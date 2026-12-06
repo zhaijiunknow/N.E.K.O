@@ -1772,9 +1772,12 @@ class QQOpenPlatformConnection(QQOpenPlatformMediaMixin, ConnectionBase):
         return expanded
 
     async def send_group_message_segments(
-        self, group_id: str, segments: list[dict[str, Any]], *, record_sent: bool = True, keyboard: str = ""
+        self, group_id: str, segments: list[dict[str, Any]], *, record_sent: bool = True, raise_errors: bool = False, keyboard: str = ""
     ) -> Optional[str]:
-        """Convert OneBot segments to QQ Open Platform format and send."""
+        """Send segments; raise_errors opts host callers into failure reporting.
+
+        Legacy callers retain the failure-as-None contract by default.
+        """
         content_parts: list[str] = []
         reply_msg_id = ""
         at_user_id = ""
@@ -1806,6 +1809,8 @@ class QQOpenPlatformConnection(QQOpenPlatformMediaMixin, ConnectionBase):
         try:
             await self._ensure_token()
         except Exception as exc:
+            if raise_errors:
+                raise
             # The classified QQOpenPlatformAPIError used to escape here: the review
             # contract for these senders is "None means not delivered", and the caller
             # awaits them without a try, so raising lost the whole reply instead of
@@ -1885,6 +1890,9 @@ class QQOpenPlatformConnection(QQOpenPlatformMediaMixin, ConnectionBase):
                 self.record_sent_message_id(msg_id)
             return msg_id if msg_id else None
         except Exception as e:
+            # Host callers need sanitized error codes; legacy callers keep None.
+            if raise_errors:
+                raise
             if self.logger:
                 self.logger.warning(f"[QQOpenPlatform] 发送群消息失败: {e}")
             return None
@@ -1916,12 +1924,13 @@ class QQOpenPlatformConnection(QQOpenPlatformMediaMixin, ConnectionBase):
         )
 
     async def send_private_message_segments(
-        self, user_id: str, segments: list[dict[str, Any]], *, record_sent: bool = True
+        self, user_id: str, segments: list[dict[str, Any]], *, record_sent: bool = True, raise_errors: bool = False
     ) -> Optional[str]:
         """Convert OneBot segments to QQ Open Platform private format and send.
 
         QQ Open Platform private chat supports only plain text + images; other types
-        degrade to text placeholders.
+        degrade to text placeholders. Host callers opt into failure reporting
+        with raise_errors; legacy callers retain failure-as-None by default.
         """
         content_parts: list[str] = []
         image_url = ""
@@ -1971,6 +1980,8 @@ class QQOpenPlatformConnection(QQOpenPlatformMediaMixin, ConnectionBase):
         try:
             await self._ensure_token()
         except Exception as exc:
+            if raise_errors:
+                raise
             # Same reason as the group branch above.
             if self.logger:
                 self.logger.warning(f"[QQOpenPlatform] 私聊消息发送前 token 不可用: {exc}")
@@ -2012,6 +2023,9 @@ class QQOpenPlatformConnection(QQOpenPlatformMediaMixin, ConnectionBase):
                 self.record_sent_message_id(msg_id)
             return msg_id if msg_id else None
         except Exception as e:
+            # Host callers need sanitized error codes; legacy callers keep None.
+            if raise_errors:
+                raise
             if self.logger:
                 self.logger.warning(f"[QQOpenPlatform] 发送私聊失败: {e}")
             return None
