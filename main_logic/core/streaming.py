@@ -1082,6 +1082,13 @@ class StreamingMixin:
                             nonlocal _cb_turn_committed
                             _cb_turn_committed = True
 
+                        # PLATFORM_PROMPT_INTEGRATION: host-resolved image pixels belong
+                        # to THIS owner request, never the shared next-consumer image queue.
+                        # Only the task-local privileged ingress can supply this field.
+                        if message_source == "platform_owner" and message.get("platform_images"):
+                            from main_logic.platform_turn import current_platform_turn
+                            if current_platform_turn(self) is not None:
+                                stream_text_kwargs["turn_images"] = message["platform_images"]
                         if _agent_cb_images:
                             stream_text_kwargs["system_prefix_images"] = _agent_cb_images
                         if _agent_cb_drained:

@@ -55,6 +55,7 @@ from config.prompts.prompts_messenger import (
     CHANNEL_CONSOLIDATION_SYSTEM_PROMPT,
     detect_sensitive_note_line,
 )
+from nekopower.host.platform_input import restore_content
 from nekopower.host.ledger import Ledger
 from nekopower.host.memory_bridge import MemoryBridge, NullMemoryBridge
 
@@ -408,7 +409,7 @@ class ChannelConsolidator:
             pending_memo_text = str(cur_row["pending_memo_text"] or "") if cur_row is not None else ""
             rows = conn.execute(
                 "SELECT id, platform, external_chat_id, chat_type, lanlan_name, direction, "
-                "sender_id, sender_name, text, created_at, plugin_id, trust_tier, is_owner "
+                "sender_id, sender_name, text, content_json, created_at, plugin_id, trust_tier, is_owner "
                 "FROM channel_messages "
                 "WHERE channel_slug = ? AND id > ? AND direction IN ('in', 'out') "
                 "ORDER BY id ASC LIMIT 500",
@@ -625,7 +626,12 @@ class ChannelConsolidator:
                 formatted_lines.append(line)
                 used_tokens += tok
                 if is_owner_inbound:
-                    owner_msgs.append((int(row["id"]), row_text, ts_val))
+                    # Quoted third-party text and attachment annotations are reply
+                    # context, NOT evidence of facts spoken by this owner.
+                    content = restore_content(row.get("content_json", ""))
+                    owner_text = str(content.get("text", row_text)).strip()
+                    if owner_text:
+                        owner_msgs.append((int(row["id"]), owner_text, ts_val))
             last_id = int(selected_rows[-1]["id"]) if selected_rows else cursor_id
             return selected_rows, formatted_lines, owner_msgs, last_id
 

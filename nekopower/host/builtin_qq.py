@@ -46,7 +46,7 @@ QQ_SOURCE = PlatformSource("qq_official", group_delivery_is_admission=True)
 QQ_DESCRIPTOR = PlatformDescriptor(
     id="qq-official", source=QQ_SOURCE, name="QQ 官方平台",
     description="通过 QQ 官方机器人接收私聊与群聊消息。", mark="QQ",
-    capabilities=("direct", "group", "text"),
+    capabilities=("direct", "group", "text", "image", "audio", "file", "reference"),
 )
 PLUGIN_ID = QQ_SOURCE.binding_id
 PLATFORM = QQ_SOURCE.platform
@@ -76,6 +76,10 @@ def normalize_message(message: dict[str, Any]) -> PlatformMessage | None:
         "sender_name": str(message.get("user_nickname") or ""),
         "external_message_id": str(message.get("message_id") or ""),
         "text": str(message.get("content") or ""),
+        # PLATFORM_PROMPT_INTEGRATION: transport metadata only. Shared ingress
+        # validates it and renders unavailable bodies; no QQ-specific persona.
+        "attachments": message.get("attachments", []),
+        "quoted_message_id": message.get("quoted_message_id", ""),
         "mentioned": bool(message.get("is_at_bot") or message.get("is_reply_to_bot")),
     }
 

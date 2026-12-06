@@ -103,3 +103,59 @@ async def test_signing_failure_does_not_send_or_consume_turn(monkeypatch, caplog
     assert result.reason == "session_busy"
     post.assert_not_awaited()
     assert "private-key-location" not in caplog.text
+
+
+async def test_media_notice_reaches_existing_core_without_claiming_body_access(monkeypatch):
+    from nekopower.host.platform_input import normalize_attachments, render_content
+    post = AsyncMock(return_value=httpx.Response(200, json={
+        "ok": True, "started": True, "text": "reply", "reason": "",
+    }, request=httpx.Request("POST", "http://test/internal/platform/dialogue")))
+    monkeypatch.setattr(bridge, "get_internal_http_client", lambda: SimpleNamespace(post=post))
+    args = inputs()
+    content = {"version": 1, "text": "", "attachments": normalize_attachments([
+        {"type": "audio", "transcript": "platform voice text", "url": "https://cdn.example/token"},
+        {"type": "image", "name": "picture.png"},
+        {"type": "file", "name": "document.pdf"},
+    ])}
+    args["batch"][0].update(content=content, text=render_content("", content))
+    assert (await bridge.run_owner_core_turn(**args)).ok
+    assert post.call_args.kwargs["json"]["contents"] == [content]
+    sent = post.call_args.kwargs["json"]["text"]
+    assert "platform voice text" in sent and "picture.png" in sent and "document.pdf" in sent
+    assert "NOT been downloaded or read" in sent and "https://cdn.example/token" not in sent
+
+
+async def test_full_owner_media_http_hop_uses_shared_resolver(monkeypatch):
+    import io
+    from PIL import Image
+    from fastapi import FastAPI
+    from main_routers import platform_dialogue_router as routes
+    from tests.unit.test_platform_core_gateway import Manager
+    from nekopower.host.platform_input import render_content
+    from utils.platform_media import PlatformMediaResolver
+    image = io.BytesIO()
+    Image.new("RGB", (12, 12), "blue").save(image, format="PNG")
+    manager = Manager()
+    received = []
+    original = manager._process_stream_input
+    async def capture(message):
+        received.append(message)
+        await original(message)
+    manager._process_stream_input = capture
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.state.platform_media_resolver = PlatformMediaResolver(AsyncMock(), downloader=AsyncMock(return_value=image.getvalue()))
+    monkeypatch.setattr(routes, "get_session_manager", lambda: {"cat": manager})
+    monkeypatch.setattr(routes, "_authorize", AsyncMock(return_value=True))
+    monkeypatch.setattr(routes, "instance_key", lambda: "test-key")
+    monkeypatch.setattr(bridge.instance_access, "instance_key", lambda: "test-key")
+    content = {"text": "describe", "attachments": [{"type": "image", "url": "https://cdn.example/secret"}]}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:48911") as client:
+        monkeypatch.setattr(bridge, "get_internal_http_client", lambda: client)
+        result = await bridge.run_owner_core_turn(character="cat", platform="qq_official", sender_id="owner",
+            chat_id="owner", batch=[{"id": 1, "event_id": "media", "content": content, "text": render_content("describe", content)}])
+    assert result.ok and result.tool_used and manager.calls == 1
+    assert received[0]["platform_images"][0].startswith("/9j/")
+    assert "image_attached" in received[0]["data"] and "secret" not in received[0]["data"]
+    assert "NOT been downloaded" not in received[0]["data"]
+    assert received[0]["source"] == "platform_owner"

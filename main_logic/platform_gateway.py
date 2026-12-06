@@ -5,7 +5,7 @@ import asyncio
 import hashlib
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from config import nekopower_settings as settings
 from main_logic.platform_turn import OwnerTurnAccess, PlatformTurnOutput, bind_platform_turn
@@ -19,6 +19,7 @@ class OwnerDialogueRequest:
     chat_id: str
     request_id: str
     text: str
+    contents: list[dict] = field(default_factory=list)
 
 
 def outcome(reason="", *, text="", started=False):
@@ -26,10 +27,11 @@ def outcome(reason="", *, text="", started=False):
 
 
 class OwnerDialogueGateway:
-    def __init__(self, managers, authorize):
+    def __init__(self, managers, authorize, *, resolve_media=None):
         self.managers = managers
         self.authorize = authorize
         self.entries = {}
+        self.resolve_media = resolve_media
 
     async def submit(self, request: OwnerDialogueRequest):
         # Recheck even a cached response: an unbound owner cannot collect it.
@@ -37,7 +39,8 @@ class OwnerDialogueGateway:
         if authorized is not True:
             return outcome("session_busy" if authorized is None else "owner_not_authorized")
         key = (request.character, request.platform, request.sender_id, request.chat_id, request.request_id)
-        fingerprint = hashlib.sha256(request.text.encode("utf-8")).hexdigest()
+        fingerprint = hashlib.sha256(json.dumps([request.text, request.contents],
+            ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
         now = time.monotonic()
         for old_key, (_, task, created) in list(self.entries.items()):
             if task.done() and now - created > settings.PLATFORM_CORE_CACHE_TTL_SECONDS:
@@ -123,6 +126,39 @@ class OwnerDialogueGateway:
                         request.character, request.platform, request.sender_id,
                         request.chat_id, request.request_id,
                     ], ensure_ascii=False).encode()).hexdigest()
+                    turn_text = request.text
+                    turn_images = []
+                    before_media_epoch = getattr(manager, "_user_session_abandon_epoch", 0)
+                    if request.contents:
+                        if self.resolve_media is None:
+                            return outcome("media_unavailable")
+                        try:
+                            media = await self.resolve_media(request.character, request.contents)
+                            from utils.tokenize import truncate_to_tokens
+                            turn_text = media["guidance"] + "\n" + truncate_to_tokens(
+                                "\n".join(media["texts"]), settings.PLATFORM_MEDIA_PROMPT_MAX_TOKENS,
+                            )
+                            turn_images = [image["data"] for image in media["images"]]
+                        except Exception:
+                            # Honest metadata fallback; never start a separate reply model.
+                            turn_text = request.text
+                        # Media I/O can take time. Trust and the live session must still match.
+                        authorized = await self.authorize(request)
+                        if authorized is not True:
+                            return outcome("session_busy" if authorized is None else "owner_not_authorized")
+                        if (manager.session is not admitted_session or not manager.is_active
+                                or not manager.session_ready or not manager.session.is_idle()
+                                or getattr(manager, "_user_session_abandon_epoch", 0) != before_media_epoch
+                                or getattr(manager, "input_mode", "text") != "text"
+                                or getattr(manager, "is_hot_swap_imminent", False)
+                                or getattr(manager, "_takeover_active", False)
+                                or getattr(manager, "_starting_session_count", 0)
+                                or getattr(manager, "pending_input_data", None)
+                                or getattr(manager, "_pending_input_flush_active", False)
+                                or getattr(manager.session, "_pending_images", None)
+                                or getattr(manager, "_request_staged_images", None)
+                                or self.managers().get(request.character) is not manager):
+                            return outcome("session_busy")
                     admitted_session = manager.session
                     admitted_epoch = getattr(manager, "_user_session_abandon_epoch", 0)
                     output = PlatformTurnOutput(wire_id)
@@ -130,8 +166,9 @@ class OwnerDialogueGateway:
                     async with bind_platform_turn(manager, output, access):
                         started = True
                         await manager._process_stream_input({
-                            "input_type": "text", "data": request.text,
-                            "memory_text": request.text, "source": "platform_owner",
+                            "input_type": "text", "data": turn_text,
+                            **({"platform_images": turn_images} if turn_images else {}),
+                            "memory_text": turn_text, "source": "platform_owner",
                             "request_id": wire_id,
                         })
                         # Final notifications can be dispatched by Core child tasks.

@@ -12,7 +12,9 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypedDict
+from typing import Any, Literal, Protocol, TypedDict, NotRequired
+
+from nekopower.host.platform_input import PlatformAttachment
 
 logger = logging.getLogger(__name__)
 _ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
@@ -40,7 +42,7 @@ class PlatformSource:
 
 
 class PlatformMessage(TypedDict):
-    """Normalized text event; the shared ingress validates all values before use."""
+    """Normalized platform event; the shared ingress validates all values before use."""
     platform: str
     chat_type: Literal["dm", "group"]
     external_chat_id: str
@@ -49,6 +51,8 @@ class PlatformMessage(TypedDict):
     external_message_id: str
     text: str
     mentioned: bool
+    attachments: NotRequired[list[PlatformAttachment]]
+    quoted_message_id: NotRequired[str]
 
 
 @dataclass(frozen=True)

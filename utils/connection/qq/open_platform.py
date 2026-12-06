@@ -2440,13 +2440,32 @@ class QQOpenPlatformConnection(QQOpenPlatformMediaMixin, ConnectionBase):
     @staticmethod
     def _extract_attachments(data: dict[str, Any]) -> list[dict[str, Any]]:
         attachments: list[dict[str, Any]] = []
-        for att in data.get("attachments") or []:
-            if isinstance(att, dict):
-                url = att.get("url") or ""
-                content_type = str(att.get("content_type") or "")
-                if url:
-                    att_type = "image" if content_type.startswith("image/") else "file"
-                    attachments.append({"type": att_type, "url": url})
+        raw = data.get("attachments")
+        if not isinstance(raw, list):
+            return attachments
+        for att in raw:
+            if not isinstance(att, dict):
+                continue
+            content_type = str(att.get("content_type") or "").lower().split(";", 1)[0].strip()
+            category = content_type.split("/", 1)[0]
+            # QQ also sends platform labels rather than MIME types: an observed
+            # voice attachment had content_type="voice" and asr_refer_text.
+            # Normalize at the transport boundary, not in the shared resolver;
+            # otherwise a valid transcript is routed into document extraction.
+            if content_type == "voice":
+                category = "audio"
+            att_type = category if category in {"image", "audio", "video"} else "file"
+            # Keep even a missing/expired URL: an attachment-only event must not
+            # silently become an empty text event. Shared ingress applies bounds.
+            item = {"type": att_type, "url": att.get("url") or "",
+                    "content_type": content_type,
+                    "name": att.get("filename") or att.get("name") or ""}
+            for key in ("size", "width", "height"):
+                if key in att:
+                    item[key] = att[key]
+            if isinstance(att.get("asr_refer_text"), str):
+                item["transcript"] = att["asr_refer_text"]
+            attachments.append(item)
         return attachments
 
     # ==========================================

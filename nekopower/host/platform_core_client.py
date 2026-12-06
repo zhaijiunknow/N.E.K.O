@@ -38,12 +38,19 @@ async def run_owner_core_turn(*, character, platform, sender_id, chat_id, batch)
         # Definitely not sent. Log only the type, never key/path/prompt details.
         logger.warning("[PlatformCore] signing failed: %s", type(exc).__name__)
         return DialogueTurnResult(ok=False, fallback=False, reason="session_busy")
+    contents = [item.get("content") or {"text": str(item.get("text") or "")} for item in batch]
+    has_media = any(c.get("attachments") for c in contents)
+    media_fits = (len(contents) <= settings.PLATFORM_MEDIA_MAX_MESSAGES
+                  and len(json.dumps(contents, ensure_ascii=False)) <= settings.PLATFORM_MEDIA_WIRE_CHARS)
+    # Oversized structured batches use the honest metadata-only prompt rather
+    # than a 422 which could otherwise be mistaken for uncertain delivery.
+    media_payload = {"contents": contents} if has_media and media_fits else {}
     started_at = time.monotonic()
     try:
         response = await get_internal_http_client().post(
             f"http://127.0.0.1:{MAIN_SERVER_PORT}/internal/platform/dialogue",
             json={"character": character, "platform": platform, "sender_id": sender_id,
-                  "chat_id": chat_id, "request_id": request_id, "text": text},
+                  "chat_id": chat_id, "request_id": request_id, "text": text, **media_payload},
             headers={instance_access.INTERNAL_SERVICE_HEADER: proof},
             timeout=settings.PLATFORM_CORE_HTTP_TIMEOUT_SECONDS,
         )
@@ -66,3 +73,35 @@ async def run_owner_core_turn(*, character, platform, sender_id, chat_id, batch)
         duration_seconds=max(0.0, time.monotonic() - started_at) if result["started"] else 0.0,
         reason=str(result.get("reason") or ""),
     )
+
+
+async def resolve_batch_media(*, character, batch, allow_images=True):
+    """Resolve scoped input through Main's shared media service, never owner Core."""
+    contents = [item.get("content") or {"text": str(item.get("text") or "")} for item in batch]
+    if not any(c.get("attachments") for c in contents):
+        return []
+    try:
+        key = await asyncio.to_thread(instance_access.instance_key)
+        proof = instance_access.internal_service_proof(
+            key, "POST", "/internal/platform/media", port=MAIN_SERVER_PORT,
+        )
+        response = await get_internal_http_client().post(
+            f"http://127.0.0.1:{MAIN_SERVER_PORT}/internal/platform/media",
+            json={"character": character, "contents": contents, "allow_images": allow_images},
+            headers={instance_access.INTERNAL_SERVICE_HEADER: proof},
+            timeout=settings.PLATFORM_MEDIA_RESOLVE_SECONDS + settings.PLATFORM_MEDIA_DOWNLOAD_SECONDS + 5,
+        )
+        response.raise_for_status()
+        result = response.json()
+        texts, images = result["texts"], result["images"]
+        if len(texts) != len(batch) or not all(isinstance(t, str) for t in texts):
+            raise ValueError("invalid_media_result")
+        guidance = str(result.get("guidance") or "")
+        for index, (item, text) in enumerate(zip(batch, texts)):
+            # Ephemeral turn text only; do not overwrite canonical owner utterances.
+            item["text"] = (guidance + "\n" if index == 0 else "") + text
+        return images
+    except Exception:
+        # Existing metadata-only text explicitly says bodies have not been read.
+        # Extraction does not start a reply, so it cannot duplicate a model turn.
+        return []

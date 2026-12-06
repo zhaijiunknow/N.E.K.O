@@ -236,7 +236,8 @@ async def test_history_copy_does_not_duplicate_owner_fact_extraction_or_dispatch
                            {"role": "assistant", "content": "reply"}]) is None
 
 
-async def test_actual_core_text_ingress_reuses_session_and_callbacks(monkeypatch):
+@pytest.mark.parametrize("with_media", [False, True])
+async def test_actual_core_text_ingress_reuses_session_and_callbacks(monkeypatch, with_media):
     from main_logic import core, public_knowledge, turn_context as tc
     from tests.unit.test_core_game_route_memory_contract import (
         _make_callback_media_manager, _make_offline_session_for_callback_media,
@@ -273,14 +274,24 @@ async def test_actual_core_text_ingress_reuses_session_and_callbacks(monkeypatch
         await kwargs["response_done_callback"]()
 
     session.stream_text = AsyncMock(side_effect=stream_text)
-    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True))
-    result = await gateway.submit(request())
-    assert result == {"ok": True, "text": "reply to QQ text", "reason": "", "started": True}
+    resolve = AsyncMock(return_value={"texts": ["QQ text"], "guidance": "", "images": [{"data": "actual-pixels"}]})
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True), resolve_media=resolve)
+    contents = [{"attachments": [{"type": "image", "url": "https://cdn.example/i"}]}] if with_media else []
+    result = await gateway.submit(request(contents=contents))
+    assert result["ok"] and result["started"]
+    assert result["text"].replace("\n", "").strip() == "reply to QQ text"
+    if with_media:
+        assert session.stream_text.call_args.kwargs["turn_images"] == ["actual-pixels"]
+    else:
+        assert "turn_images" not in session.stream_text.call_args.kwargs
+    assert not session._pending_images
     assert manager.session is session
     assert seen[0][0] == ["desktop earlier"] and seen[0][1] is not None
     await manager.stream_data({"input_type": "text", "data": "desktop after", "request_id": "desktop2"})
     assert session.stream_text.await_count == 2
-    assert seen[1][0] == ["desktop earlier", "QQ text", "reply to QQ text"]
+    assert [text.replace("\n", "").strip() for text in seen[1][0]] == ["desktop earlier", "QQ text", "reply to QQ text"]
+    assert "turn_images" not in session.stream_text.call_args.kwargs
+    assert not session._pending_images
     assert seen[1][1] is None
     messages = list(manager.sync_message_queue.queue)
     assert any(m.get("data", {}).get("metadata", {}).get("source") == "platform_owner"
@@ -420,3 +431,44 @@ async def test_authority_transport_failure_is_unavailable_not_revocation(monkeyp
     from main_routers import platform_dialogue_router as routes
     monkeypatch.setattr(routes, "get_internal_http_client", lambda: SimpleNamespace(get=AsyncMock(side_effect=httpx.ReadTimeout("private"))))
     assert await routes._authorize(request()) is None
+
+
+async def test_media_identity_and_revocation_are_rechecked():
+    manager = Manager()
+    auth = AsyncMock(return_value=True)
+    async def resolve(*args):
+        auth.return_value = False
+        return {"texts": ["secret"], "guidance": "", "images": [{"data": "pixels"}]}
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, auth, resolve_media=resolve)
+    result = await gateway.submit(request(contents=[{"attachments": [{"type": "image"}]}]))
+    assert result["reason"] == "owner_not_authorized" and not result["started"]
+    assert manager.calls == 0 and manager.history == ["desktop earlier"]
+
+
+async def test_media_fingerprint_prevents_changed_attachment_replay():
+    manager = Manager()
+    resolve = AsyncMock(return_value={"texts": ["voice"], "guidance": "", "images": []})
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True), resolve_media=resolve)
+    contents = [{"attachments": [{"type": "audio", "url": "https://cdn.example/a"}]}]
+    assert (await gateway.submit(request(contents=contents)))["ok"]
+    assert (await gateway.submit(request(contents=contents)))["ok"]
+    assert resolve.await_count == manager.calls == 1
+    changed = [{"attachments": [{"type": "audio", "url": "https://cdn.example/b"}]}]
+    assert (await gateway.submit(request(contents=changed)))["reason"] == "request_conflict"
+
+
+async def test_media_route_requires_service_proof_and_has_no_dialogue(monkeypatch):
+    from main_routers import platform_dialogue_router as routes
+    from utils.instance_access import internal_service_proof, INTERNAL_SERVICE_HEADER
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.state.platform_media_resolver = SimpleNamespace(resolve=AsyncMock(return_value={"texts": [], "images": []}))
+    monkeypatch.setattr(routes, "instance_key", lambda: "test-key")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:48911") as client:
+        body = {"character": "cat", "contents": [{"text": "x"}]}
+        assert (await client.post("/internal/platform/media", json=body)).status_code == 403
+        proof = internal_service_proof("test-key", "POST", "/internal/platform/media", port=48911)
+        response = await client.post("/internal/platform/media", json=body, headers={INTERNAL_SERVICE_HEADER: proof})
+        assert response.status_code == 200
+    app.state.platform_media_resolver.resolve.assert_awaited_once_with("cat", [{"text": "x"}], allow_images=True)
+    assert not hasattr(app.state, "platform_dialogue_gateway")

@@ -311,3 +311,17 @@ async def test_owner_extract_route_real_qr_identity_and_stage1_guard(tmp_path, m
                 store._allm_extract_facts.assert_not_awaited()
     finally:
         trust_store.reset_for_tests()
+
+
+async def test_attachment_annotations_and_quotes_are_not_owner_facts(tmp_path):
+    async with setup(tmp_path) as s:
+        mid = await s.seed("I like tea. [quote: another person likes coffee]")
+        only_attachment = await s.seed("[image metadata, not read]")
+        for row_id, own_text in ((mid, "I like tea."), (only_attachment, "")):
+            await s.ledger.run(lambda conn, row_id=row_id, own_text=own_text: conn.execute(
+                "UPDATE channel_messages SET content_json=? WHERE id=?",
+                (json.dumps({"version": 1, "text": own_text, "attachments": []}), row_id),
+            ).rowcount)
+        assert (await s.run())["status"] == "consolidated"
+        assert s.memory.extract_calls[0]["messages"] == ["I like tea."]
+        assert (await s.cursor())["last_message_id"] == only_attachment

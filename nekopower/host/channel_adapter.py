@@ -78,6 +78,10 @@ from nekopower.host.memory_bridge import (
 from nekopower.host.paths import HostPaths
 from nekopower.host.platform_adapters import PlatformSource
 
+from nekopower.host.platform_input import (
+    normalize_attachments, normalize_reference, render_content, restore_content, resolve_reference,
+)
+
 logger = logging.getLogger(__name__)
 
 _PLATFORM_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
@@ -160,6 +164,7 @@ CREATE TABLE IF NOT EXISTS channel_messages (
     sender_id TEXT NOT NULL,
     sender_name TEXT NOT NULL DEFAULT '',
     text TEXT NOT NULL,
+    content_json TEXT NOT NULL DEFAULT '{}',
     trust_tier TEXT NOT NULL,
     is_owner INTEGER NOT NULL DEFAULT 0,
     mentioned INTEGER NOT NULL DEFAULT 0,
@@ -970,7 +975,7 @@ class ExternalChannelAdapter:
                 )
             rows = conn.execute(
                 "SELECT m.id, m.channel_slug, m.plugin_id, m.platform, m.external_chat_id, "
-                "m.external_message_id, m.direction, m.sender_id, m.sender_name, m.text, m.trust_tier, "
+                "m.external_message_id, m.direction, m.sender_id, m.sender_name, m.text, m.content_json, m.trust_tier, "
                 "m.is_owner, m.mentioned, m.chat_type, m.lanlan_name, m.prefilter_passed, "
                 "p.respond_mode AS pol_respond_mode "
                 "FROM channel_messages m "
@@ -1098,6 +1103,7 @@ class ExternalChannelAdapter:
                 "sender_id": raw_sender,
                 "sender_name": str(r["sender_name"]),
                 "text": str(r["text"]),
+                "content": restore_content(r["content_json"]),
                 "trust_tier": str(r["trust_tier"]),
                 "is_owner": bool(r["is_owner"]),
                 "mentioned": row_mentioned,
@@ -2209,12 +2215,25 @@ class ExternalChannelAdapter:
             ) if not value]
             return {"accepted": False, "reason": "invalid_identifiers", "invalid_fields": invalid_fields}
 
-        raw_text = payload.get("text")
-        if not isinstance(raw_text, str) or not raw_text.strip():
-            return {"accepted": False, "reason": "empty_text"}
-        text = raw_text.strip()
-        if len(text) > int(settings.MESSENGER_INBOUND_MAX_CHARS):
+        raw_text = payload.get("text", "")
+        if not isinstance(raw_text, str):
+            return {"accepted": False, "reason": "invalid_text"}
+        raw_text = raw_text.strip()
+        if len(raw_text) > int(settings.MESSENGER_INBOUND_MAX_CHARS):
             return {"accepted": False, "reason": "text_too_long"}
+        try:
+            attachments = normalize_attachments(payload.get("attachments"))
+            quoted_id = normalize_reference(payload.get("quoted_message_id"))
+            content = {}
+            if attachments or quoted_id:
+                content = {"version": 1, "text": raw_text, "attachments": attachments}
+                if quoted_id:
+                    content["reference"] = {"message_id": quoted_id, "status": "unavailable"}
+            text = render_content(raw_text, content)
+        except ValueError as exc:
+            return {"accepted": False, "reason": str(exc)}
+        if not text:
+            return {"accepted": False, "reason": "empty_text"}
 
         sender_name = " ".join(str(payload.get("sender_name") or "").split())[:64]
         mentioned = bool(payload.get("mentioned", False))
@@ -2320,6 +2339,7 @@ class ExternalChannelAdapter:
         now = self._clock()
 
         def insert_message(conn: sqlite3.Connection) -> tuple[int, bool, str]:
+            nonlocal text
             if self._closed:
                 return 0, False, "host_shutting_down"
             # Atomically re-verify plugin binding and channel authorization inside the write
@@ -2362,12 +2382,24 @@ class ExternalChannelAdapter:
             ).fetchone()
             if existing is not None:
                 return int(existing["id"]), True, ""
+            if quoted_id:
+                # Resolve only AFTER authorization, inside the same write transaction.
+                # No network lookup and no expansion of nested quoted context.
+                content["reference"] = resolve_reference(
+                    conn, message_id=quoted_id, plugin_id=clean_plugin, platform=platform,
+                    chat_id=external_chat_id, chat_type=chat_type, channel_slug=channel_slug,
+                )
+                try:
+                    text = render_content(raw_text, content)
+                except ValueError:
+                    content["reference"] = {"message_id": quoted_id, "status": "unavailable"}
+                    text = render_content(raw_text, content)
             cur = conn.execute(
                 "INSERT INTO channel_messages "
                 "(channel_slug, plugin_id, platform, external_chat_id, external_message_id, direction, "
                 "sender_id, sender_name, text, trust_tier, is_owner, mentioned, chat_type, lanlan_name, "
-                "dispatch_pending, created_at) "
-                "VALUES (?, ?, ?, ?, ?, 'in', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                "dispatch_pending, created_at, content_json) "
+                "VALUES (?, ?, ?, ?, ?, 'in', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
                 (
                     channel_slug,
                     clean_plugin,
@@ -2383,6 +2415,7 @@ class ExternalChannelAdapter:
                     chat_type,
                     lanlan_name,
                     now,
+                    json.dumps(content, ensure_ascii=False),
                 ),
             )
             return int(cur.lastrowid), False, ""
@@ -2413,6 +2446,7 @@ class ExternalChannelAdapter:
             "sender_id": sender_id,
             "sender_name": sender_name,
             "text": text,
+            "content": content,
             "trust_tier": trust_tier,
             "is_owner": is_owner,
             "mentioned": mentioned,
@@ -4786,19 +4820,22 @@ class ExternalChannelAdapter:
             raise
 
         batch_msg_ids = {int(it["id"]) for it in batch if isinstance(it.get("id"), int)}
-        msg_lines = [
-            f"[Governance update] {item['text']}"
-            if item.get("is_system_wake")
-            else f"[{item['event_id']}] {item.get('sender_name') or item['sender_id']}: {item['text']}"
-            for item in batch
-        ]
-        incoming_raw = (
-            CHANNEL_INCOMING_INTRO_TEMPLATE.format(chat_type=chat_type, platform=platform)
-            + "\n"
-            + "\n".join(msg_lines)
-        )
         total_budget = int(settings.DIALOGUE_PROMPT_TEXT_MAX_TOKENS)
-        incoming_section = truncate_to_tokens(incoming_raw, total_budget)
+
+        def _incoming_section(items=None):
+            msg_lines = [
+                f"[Governance update] {item['text']}"
+                if item.get("is_system_wake")
+                else f"[{item['event_id']}] {item.get('sender_name') or item['sender_id']}: {item['text']}"
+                for item in (batch if items is None else items)
+            ]
+            incoming_raw = (
+                CHANNEL_INCOMING_INTRO_TEMPLATE.format(chat_type=chat_type, platform=platform)
+                + "\n" + "\n".join(msg_lines)
+            )
+            return truncate_to_tokens(incoming_raw, total_budget)
+
+        incoming_section = _incoming_section()
         incoming_tokens = count_tokens(incoming_section)
 
         turn_state: dict[str, Any] = {
@@ -5325,6 +5362,26 @@ class ExternalChannelAdapter:
                     chat_id=external_chat_id, batch=batch,
                 )
             else:
+                if any((item.get("content") or {}).get("attachments") for item in batch):
+                    from nekopower.host.platform_core_client import resolve_batch_media
+                    allow_images = True
+                    capabilities = getattr(self._channels, "capabilities", None)
+                    if callable(capabilities):
+                        try:
+                            caps = await capabilities(lanlan_name=lanlan_name,
+                                channel_kind=channel_kind, session_key=session_key)
+                            allow_images = caps.get("supports_images") is True
+                        except Exception:
+                            allow_images = False
+                    # Do not mutate retry/recovery input or the canonical owner utterance.
+                    media_batch = [dict(item) for item in batch]
+                    media_images = await resolve_batch_media(
+                        character=lanlan_name, batch=media_batch, allow_images=allow_images,
+                    )
+                    incoming_section = _incoming_section(media_batch)
+                    incoming_tokens = count_tokens(incoming_section)
+                    if media_images:
+                        turn_call_kwargs["images"] = media_images
                 result = await self._channels.run_dialogue_turn(**turn_call_kwargs)
         except BaseException:
             _release_unconfirmed_notices(schedule_retry=True)
@@ -6546,7 +6603,7 @@ class ExternalChannelAdapter:
                             placeholders = ",".join("?" for _ in waiting_ids)
                             rows = conn.execute(
                                 "SELECT m.id, m.channel_slug, m.plugin_id, m.platform, m.external_chat_id, "
-                                "       m.external_message_id, m.sender_id, m.sender_name, m.text, "
+                                "       m.external_message_id, m.sender_id, m.sender_name, m.text, m.content_json, "
                                 "       m.trust_tier, m.is_owner, m.mentioned, m.chat_type, m.lanlan_name, "
                                 "       m.prefilter_passed, p.respond_mode AS pol_respond_mode "
                                 "FROM channel_messages m "
@@ -6579,6 +6636,7 @@ class ExternalChannelAdapter:
                                         "sender_id": str(r["sender_id"]),
                                         "sender_name": str(r["sender_name"]),
                                         "text": str(r["text"]),
+                                        "content": restore_content(r["content_json"]),
                                         "trust_tier": str(r["trust_tier"]),
                                         "is_owner": bool(r["is_owner"]),
                                         "mentioned": bool(r["mentioned"]),
