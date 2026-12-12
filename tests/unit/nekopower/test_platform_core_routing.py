@@ -241,6 +241,26 @@ async def test_account_replacement_invalidates_pending_and_running_claims(tmp_pa
             assert outbox > 0
 
 
+@pytest.mark.parametrize("oversize", [False, True])
+async def test_reference_only_client_sends_canonical_words_outside_media_budget(tmp_path, monkeypatch, oversize):
+    import httpx
+    from types import SimpleNamespace
+    from nekopower.host import platform_core_client as client
+    from config import nekopower_settings as settings
+    post = AsyncMock(return_value=httpx.Response(200, json={"ok": True, "started": True, "text": "reply"},
+        request=httpx.Request("POST", "http://test")))
+    monkeypatch.setattr(client, "get_internal_http_client", lambda: SimpleNamespace(post=post))
+    monkeypatch.setattr(client.instance_access, "instance_key", lambda: "test-key")
+    content = {"text": "Yes, that one", "reference": {"text": "somebody else's words"}}
+    if oversize:
+        content["attachments"] = [{"type": "image", "url": "https://example.com/image"}]
+        monkeypatch.setattr(settings, "PLATFORM_MEDIA_WIRE_CHARS", 1)
+    result = await client.run_owner_core_turn(character="Neko", platform="qq_official", sender_id="owner", chat_id="owner",
+        batch=[{"id": 1, "text": 'Yes, that one [reference JSON and guidance]', "content": content}])
+    assert result.ok
+    body = post.call_args.kwargs["json"]
+    assert "contents" not in body
+    assert body["memory_text"] == "Yes, that one"
 
 
 @pytest.mark.parametrize("failure,retry", [("pool", True), ("proof", True), ("read", False), ("other403", False), ("server", False)])
@@ -264,6 +284,30 @@ async def test_core_http_retry_only_when_definitely_not_started(monkeypatch, fai
     assert result.reason == ("session_busy" if retry else "core_delivery_unknown")
 
 
+async def test_oversized_media_metadata_keeps_supplied_speech(monkeypatch):
+    import httpx
+    from types import SimpleNamespace
+    from nekopower.host import platform_core_client as client
+    from config import nekopower_settings as settings
+    post = AsyncMock(return_value=httpx.Response(200, json={"ok": True, "started": True, "text": "reply"},
+        request=httpx.Request("POST", "http://test")))
+    monkeypatch.setattr(client, "get_internal_http_client", lambda: SimpleNamespace(post=post))
+    monkeypatch.setattr(client.instance_access, "instance_key", lambda: "test-key")
+    monkeypatch.setattr(settings, "PLATFORM_MEDIA_WIRE_CHARS", 1)
+    batch = [
+        {"id": 1, "text": "rendered speech", "content": {"text": "", "attachments": [{"type": "audio", "transcript": "tea"}]}},
+        {"id": 2, "text": "correction", "content": {"text": "coffee", "reference": {"text": "other person's words"}}},
+    ]
+    result = await client.run_owner_core_turn(character="Neko", platform="qq_official", sender_id="owner", chat_id="owner", batch=batch)
+    assert result.ok
+    body = post.call_args.kwargs["json"]
+    assert "contents" not in body and body["memory_text"] == "tea\ncoffee"
+    post.reset_mock()
+    monkeypatch.setattr(settings, "PLATFORM_CORE_MAX_TEXT_CHARS", 100)
+    batch[0]["content"]["attachments"][0]["transcript"] = "voice" * 100
+    result = await client.run_owner_core_turn(character="Neko", platform="qq_official", sender_id="owner", chat_id="owner", batch=batch)
+    assert result.reason == "invalid_core_input"
+    post.assert_not_awaited()
 
 
 @pytest.mark.parametrize("retire", [True, False])
@@ -333,6 +377,23 @@ async def test_owner_core_admission_rechecks_live_master_switch(tmp_path, monkey
             sender_id="owner", chat_id="owner") is False
 
 
+async def test_switch_off_during_media_denies_real_gateway_admission(tmp_path):
+    from main_logic.platform_gateway import OwnerDialogueGateway, OwnerDialogueRequest
+    from tests.unit.test_platform_core_gateway import Manager
+    state = {"on": True}
+    async with setup(tmp_path, enabled=lambda: state["on"]) as (host, memory, source):
+        manager = Manager()
+        async def authorize(req):
+            return await host.channel_adapter.authorize_owner_core(character=req.character,
+                platform=req.platform, sender_id=req.sender_id, chat_id=req.chat_id)
+        async def resolve(*args):
+            state["on"] = False
+            return {"transcripts": [[]], "media_texts": [""], "guidance": "", "images": []}
+        gateway = OwnerDialogueGateway(lambda: {"Neko": manager}, authorize, resolve_media=resolve)
+        result = await gateway.submit(OwnerDialogueRequest("Neko", source.platform, "owner", "owner",
+            "event", "media", contents=[{"attachments": [{"type": "image"}]}]))
+        assert result["reason"] == "owner_not_authorized" and result["started"] is False
+        assert manager.calls == 0
 
 
 @pytest.mark.parametrize("default", ["", None, "Other", "Neko"])
@@ -348,6 +409,22 @@ async def test_default_lookup_unavailable_is_not_revocation(tmp_path, default, e
         assert result is (True if explicit or default == "Neko" else False if default else None)
 
 
+async def test_native_ingress_tier_and_media_count_are_batch_boundaries():
+    from config import nekopower_settings as settings
+    from nekopower.host.channel_adapter import ExternalChannelAdapter
+    rows = [{"id": i, "event_id": f"M{i}", "sender_id": "owner", "plugin_id": "@host:qq_official",
+             "platform": "qq_official", "chat_type": "dm", "text": "hi", "trust_tier": "T1", "is_owner": True,
+             "content": {"text": "hi", "attachments": [{"type": "audio", "url": "voice"}]}} for i in range(33)]
+    first, tail = ExternalChannelAdapter._split_fitting_batch(rows, max_tokens=100000)
+    limit = settings.PLATFORM_INPUT_MAX_ATTACHMENTS
+    assert first == rows[:limit] and tail == rows[limit:]
+    # With one attachment in the batch, the independent message-count cap applies.
+    rows = [row if i == 0 else {**row, "content": {"text": "hi"}} for i, row in enumerate(rows)]
+    first, tail = ExternalChannelAdapter._split_fitting_batch(rows, max_tokens=100000)
+    assert len(first) == 32 and tail == rows[32:]
+    rows[1] = {**rows[1], "trust_tier": "T2", "is_owner": False}
+    first, tail = ExternalChannelAdapter._split_fitting_batch(rows, max_tokens=100000)
+    assert first == rows[:1] and tail == rows[1:]
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -400,6 +477,30 @@ async def test_unconfigured_native_dm_retries_unavailable_owner_before_storage(t
         assert count == int(recovered)
 
 
+async def test_same_lease_core_retry_refreshes_durable_speech_and_backend(tmp_path, monkeypatch):
+    from nekopower.host import channel_adapter as module
+    monkeypatch.setattr(module, "_SESSION_BUSY_RETRY_SECONDS", 0)
+    async with setup(tmp_path) as (host, memory, source):
+        calls = 0
+        async def core(**kwargs):
+            nonlocal calls
+            calls += 1
+            item = kwargs["batch"][0]
+            row = await host.ledger.run(lambda c: c.execute("SELECT execution_backend,content_json FROM channel_messages WHERE id=?", (item["id"],)).fetchone())
+            assert row[0] == "core"
+            if calls == 1:
+                content = json.loads(row[1])
+                content["host_audio_transcripts"] = {"0": "durable speech"}
+                await host.ledger.run(lambda c: c.execute("UPDATE channel_messages SET content_json=? WHERE id=?", (json.dumps(content), item["id"])))
+                return DialogueTurnResult(ok=False, fallback=False, reason="session_busy")
+            assert item["content"]["host_audio_transcripts"] == {"0": "durable speech"}
+            return DialogueTurnResult(ok=True, fallback=False, text="reply")
+        host.channel_adapter._owner_core_turn = core
+        await host.channel_adapter.handle_platform_inbound(source, {"platform": source.platform, "chat_type": "dm",
+            "external_chat_id": "owner", "sender_id": "owner", "external_message_id": "audio-retry", "text": "caption",
+            "attachments": [{"type": "audio", "url": "https://example.com/voice.wav"}]})
+        await host.channel_adapter.drain_pending_dispatches()
+        assert calls == 2
 
 
 @pytest.mark.parametrize("backend", ["core", ""])
@@ -490,6 +591,47 @@ async def test_native_stranger_after_trust_retry_still_enters_approval_list(tmp_
         assert await host.ledger.run(lambda c: c.execute("SELECT count(*) FROM channel_messages").fetchone()[0]) == 0
 
 
+@pytest.mark.parametrize("count", [1, 7])
+async def test_scoped_asr_overflow_rejects_only_individual_oversize(tmp_path, monkeypatch, count):
+    from unittest.mock import Mock
+    from nekopower.host import platform_core_client
+    async with setup(tmp_path) as (host, memory, source):
+        adapter = host.channel_adapter
+        monkeypatch.setattr(adapter, "_kick_channel", Mock())
+        memory.owner = False
+        model = AsyncMock(return_value=DialogueTurnResult(ok=True, fallback=False, text="reply"))
+        host.channels.run_dialogue_turn = model
+        host.channels.capabilities = AsyncMock(return_value={"supports_images": False})
+        async def resolve(**kwargs):
+            for item in kwargs["batch"]:
+                item["media_text"] = "evidence"
+                item["speech"] = ["recognized speech " * (2500 if count == 1 else 400)]
+            return []
+        monkeypatch.setattr(platform_core_client, "resolve_batch_media", resolve)
+        for i in range(count):
+            result = await adapter.handle_platform_inbound(source, {"platform": source.platform, "chat_type": "group",
+                "external_chat_id": "group-room", "sender_id": "owner", "external_message_id": f"voice-{i}",
+                "mentioned": True, "text": "", "attachments": [{"type": "audio", "url": "https://example.com/a.wav"}]})
+            assert result["accepted"], result
+        slug = await host.ledger.run(lambda c: c.execute("SELECT channel_slug FROM channel_messages LIMIT 1").fetchone()[0])
+        claim = (await adapter._claim_next_batch(slug, debounced=True)).claim
+        assert len(claim.items) == count
+        await adapter._process_claim(claim)
+        while (next_claim := (await adapter._claim_next_batch(slug, debounced=True)).claim) is not None:
+            await adapter._process_claim(next_claim)
+        if count == 1:
+            model.assert_not_awaited()
+        else:
+            assert model.await_count == 2
+        rows = await host.ledger.run(lambda c: c.execute("SELECT payload_json FROM channel_outbox").fetchall())
+        from config.prompts.prompts_platform_input import get_platform_input_too_long_reply
+        from utils.language_utils import get_global_language_full
+        if count == 1:
+            assert len(rows) == 1 and json.loads(rows[0][0])["text"] == get_platform_input_too_long_reply(get_global_language_full())
+        else:
+            assert len(rows) == 2 and all(json.loads(row[0])["text"] == "reply" for row in rows)
+        assert await host.ledger.run(lambda c: c.execute("SELECT count(*) FROM channel_messages WHERE direction='in' AND status='done'").fetchone()[0]) == count
+        assert (await adapter._claim_next_batch(slug, debounced=True)).claim is None
 
 
 async def test_new_piggyback_notice_stamps_scoped_execution_lane(tmp_path):
@@ -519,6 +661,16 @@ async def test_new_piggyback_notice_stamps_scoped_execution_lane(tmp_path):
         host.channels.run_dialogue_turn.assert_awaited_once()
 
 
+async def test_only_last_pending_message_has_media_preserves_both_chunks():
+    from nekopower.host.channel_adapter import ExternalChannelAdapter
+    rows = [{"id": i, "event_id": f"M{i}", "sender_id": "owner", "plugin_id": "@host:qq_official",
+             "platform": "qq_official", "chat_type": "dm", "text": "hi", "trust_tier": "T1", "is_owner": True,
+             "content": {"text": "hi", "attachments": []}} for i in range(33)]
+    rows[-1]["content"]["attachments"] = [{"type": "audio", "url": "voice"}]
+    first, tail = ExternalChannelAdapter._split_fitting_batch(rows, max_tokens=100000)
+    assert first == rows[:32] and tail == rows[32:]
+    second, empty = ExternalChannelAdapter._split_fitting_batch(tail, max_tokens=100000)
+    assert first + second == rows and not empty
 
 
 @pytest.mark.parametrize("core_ok", [False, True])
@@ -557,8 +709,112 @@ async def test_core_turn_does_not_taint_existing_scoped_session(tmp_path, monkey
         assert "scoped before" in str(llm.requests[-1])
 
 
+async def test_image_only_budget_rejection_does_not_request_voice_recordings(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from config import nekopower_settings as settings
+    from nekopower.host import platform_core_client
+    from utils import tokenize
+    from utils.language_utils import get_global_language_full
+    from config.prompts.prompts_platform_input import get_platform_input_too_long_reply
+    async with setup(tmp_path) as (host, memory, source):
+        adapter = host.channel_adapter
+        monkeypatch.setattr(adapter, "_kick_channel", Mock())
+        monkeypatch.setattr(settings, "DIALOGUE_PROMPT_TEXT_MAX_TOKENS", 4000)
+        monkeypatch.setattr(tokenize, "count_tokens", lambda text: len(text.encode("utf-8")))
+        memory.owner = False
+        model = AsyncMock()
+        host.channels.run_dialogue_turn = model
+        host.channels.capabilities = AsyncMock(return_value={"supports_images": False})
+        async def resolve(**kwargs):
+            for item in kwargs["batch"]:
+                item["media_text"] = "image unavailable"
+                item["speech"] = []
+            return []
+        monkeypatch.setattr(platform_core_client, "resolve_batch_media", resolve)
+        result = await adapter.handle_platform_inbound(source, {"platform": source.platform, "chat_type": "group",
+            "external_chat_id": "group-room", "sender_id": "owner", "external_message_id": "long-image",
+            "mentioned": True, "text": "x" * 4000, "attachments": [{"type": "image", "url": "https://example.com/i.png"}]})
+        assert result["accepted"], result
+        slug = await host.ledger.run(lambda c: c.execute("SELECT channel_slug FROM channel_messages LIMIT 1").fetchone()[0])
+        claim = (await adapter._claim_next_batch(slug, debounced=True)).claim
+        await adapter._process_claim(claim)
+        model.assert_not_awaited()
+        rows = await host.ledger.run(lambda c: c.execute("SELECT payload_json FROM channel_outbox").fetchall())
+        assert len(rows) == 1
+        assert json.loads(rows[0][0])["text"] == get_platform_input_too_long_reply(get_global_language_full())
+        assert "语音" not in get_platform_input_too_long_reply("zh-CN")
+        assert "recording" not in get_platform_input_too_long_reply("en")
 
 
+@pytest.mark.parametrize("boundary", ["six_transcripts", "note_fits", "note_overflows", "canonical_limit"])
+async def test_compact_ingress_reaches_core_and_reply_without_losing_words(tmp_path, monkeypatch, boundary):
+    from unittest.mock import Mock
+    import httpx
+    from fastapi import FastAPI
+    from config import nekopower_settings as settings
+    from config.prompts.prompts_platform_input import PLATFORM_CONTENT_COMPACT_NOTE
+    from main_logic.platform_gateway import OwnerDialogueGateway
+    from main_logic.platform_turn import current_platform_turn
+    from main_routers import platform_dialogue_router as routes
+    from nekopower.host import platform_core_client as client
+    from tests.unit.test_platform_core_gateway import Manager
+    from utils import instance_access
+    from utils.platform_media import PlatformMediaResolver
+
+    limit = settings.PLATFORM_CORE_MAX_TEXT_CHARS
+    note_size = len(PLATFORM_CONTENT_COMPACT_NOTE) + 1
+    word_count = {"six_transcripts": 12005, "note_fits": limit - note_size,
+                  "note_overflows": limit - note_size + 1, "canonical_limit": limit}[boundary]
+    count = 6 if boundary == "six_transcripts" else 7
+    body = "b" * (word_count - 14007) if count == 7 else ""
+    attachments = [{"type": "audio", "transcript": str(i) * 2000} for i in range(count)]
+    expected = "\n".join(filter(None, [body, *(a["transcript"] for a in attachments)]))
+    assert len(expected) == word_count
+    monkeypatch.setattr(instance_access, "instance_key", lambda: "test-key")
+    monkeypatch.setattr(routes, "instance_key", lambda: "test-key")
+    manager = Manager()
+    async def reply(message):
+        assert message["memory_text"] == expected
+        assert message["data"].startswith(expected)
+        turn = current_platform_turn(manager)
+        await turn.output.send_text({"type": "gemini_response", "request_id": message["request_id"],
+                                     "text": "complete reply"})
+        await turn.output.send_turn_end({"data": "turn end", "request_id": message["request_id"]})
+    manager._process_stream_input = AsyncMock(side_effect=reply)
+    resolver = PlatformMediaResolver(AsyncMock(), downloader=AsyncMock())
+    gateway = OwnerDialogueGateway(lambda: {"Neko": manager}, AsyncMock(return_value=True),
+                                   resolve_media=resolver.resolve)
+    gateway.submit = AsyncMock(wraps=gateway.submit)
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.state.platform_dialogue_gateway = gateway
+    async with setup(tmp_path) as (host, memory, source):
+        adapter = host.channel_adapter
+        monkeypatch.setattr(adapter, "_kick_channel", Mock())
+        adapter._owner_core_turn = client.run_owner_core_turn
+        result = await adapter.handle_platform_inbound(source, {
+            "platform": source.platform, "chat_type": "dm", "external_chat_id": "owner",
+            "sender_id": "owner", "external_message_id": "boundary", "text": body,
+            "attachments": attachments})
+        assert result["accepted"], result
+        row = await host.ledger.run(lambda c: c.execute(
+            "SELECT channel_slug,text FROM channel_messages WHERE direction='in'").fetchone())
+        compact = expected + "\n" + PLATFORM_CONTENT_COMPACT_NOTE
+        assert row["text"] == (compact if len(compact) <= limit else expected)
+        claim = (await adapter._claim_next_batch(row["channel_slug"], debounced=True)).claim
+        assert claim is not None
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
+            monkeypatch.setattr(client, "get_internal_http_client", lambda: http)
+            await adapter._process_claim(claim)
+        gateway.submit.assert_awaited_once()
+        wire = gateway.submit.await_args.args[0]
+        assert wire.text == row["text"] and len(wire.text) <= limit
+        assert wire.memory_text == expected
+        manager._process_stream_input.assert_awaited_once()
+        resolver.downloader.assert_not_awaited()
+        rows = await host.ledger.run(lambda c: c.execute("SELECT payload_json FROM channel_outbox").fetchall())
+        assert len(rows) == 1
+        assert json.loads(rows[0][0])["text"] == "complete reply"
 
 
 @pytest.mark.parametrize("completion", ["failed", "release", "delivered"])
