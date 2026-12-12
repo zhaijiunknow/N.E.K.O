@@ -750,14 +750,17 @@ async def test_qr_switch_persists_recovery_intent_before_retiring_old_bot(tmp_pa
     service = await configured(tmp_path)
     seen = []
     async def retire(*args, **kwargs):
-        seen.append((kwargs, (await service.store.get())["app_id"]))
+        config = await service.store.get()
+        seen.append((kwargs, config["app_id"], config["account_switch_pending"]))
     service.bridge.bind_plugin_platform.side_effect = retire
     service.qr_login.poll = AsyncMock(return_value=({}, {"revision": 1, "app_id": "999999",
         "client_secret": "new-secret", "sandbox": False, "user_openid": "owner"}))
     service._start_locked = AsyncMock(return_value={})
     await service.qr_poll(session_id="qr")
-    assert seen == [({"enabled": False, "retire_inbound": True}, "999999")]
-    assert (await service.store.get())["app_id"] == "999999"
+    assert seen == [({"enabled": False, "retire_inbound": True}, "999999", True)]
+    config = await service.store.get()
+    assert config["app_id"] == "999999"
+    assert config["account_switch_pending"] is False
 
 @pytest.mark.asyncio
 async def test_configure_after_explicit_stop_still_retires_old_inbound(tmp_path):
@@ -2195,6 +2198,7 @@ async def test_auto_restore_joins_disconnecting_generation(tmp_path, stop, phase
         if stop:
             await asyncio.wait_for(stopper, 2)
             assert service.task is None and service.state == "stopped"
+            service.bridge.kick_recovery.assert_called_once_with()
         else:
             await until(lambda: service.state == "connected")
             assert old.done() and service.task is not old
@@ -2235,9 +2239,9 @@ async def test_fence_exit_releases_unsent_and_publishes_disconnected(tmp_path, c
         await release.wait()
         return {"ok": True}
     service.bridge.begin_outbound_delivery.side_effect = begin
-    service.bridge.pull_outbound.return_value = {"items": [{
-        "outbox_id": 1, "attempt_token": "lease", "reply_to_message_id": "in",
-        "text": "hello", "external_chat_id": "peer", "chat_type": "group"}]}
+    item = {"outbox_id": 1, "attempt_token": "lease", "reply_to_message_id": "in",
+            "text": "hello", "external_chat_id": "peer", "chat_type": "group"}
+    service.bridge.pull_outbound.return_value = {"items": [dict(item)]}
     try:
         await service.start()
         await asyncio.wait_for(entered.wait(), 2)
@@ -2251,7 +2255,8 @@ async def test_fence_exit_releases_unsent_and_publishes_disconnected(tmp_path, c
         assert isinstance(result[0], asyncio.CancelledError) is cancel
         assert (await service.snapshot())["state"] not in {"connected", "connecting", "reconnecting"}
         assert service.connection is None and connection.disconnected
-        service.bridge.release_outbound_delivery.assert_awaited_once()
+        service.bridge.begin_outbound_delivery.assert_awaited_once_with(PLUGIN_ID, item)
+        service.bridge.release_outbound_delivery.assert_awaited_once_with(PLUGIN_ID, item)
         connection.send_group_message_segments.assert_not_awaited()
         service.bridge.ack_outbound.assert_not_awaited()
     finally:
@@ -2280,6 +2285,11 @@ async def test_recovered_account_never_receives_old_accounts_real_outbox(tmp_pat
         native = BuiltinQQ(lambda: tmp_path / "credentials", adapter, factory=Connection)
         await native.configure(app_id="123", client_secret="old", sandbox=False, revision=0)
         await send(host, source, 1)
+        item = (await adapter.pull_outbound(source.binding_id, {"limit": 1}))["items"][0]
+        row = await host.ledger.run(lambda c: dict(c.execute(
+            "SELECT * FROM channel_outbox WHERE id=?", (item["outbox_id"],)).fetchone()))
+        assert row["status"] == "pending"
+        assert row["lease_token"] == item["attempt_token"] and row["lease_token"]
         bind, write = adapter.bind_plugin_platform, native.store._write
         if failure == "retire":
             monkeypatch.setattr(adapter, "bind_plugin_platform", AsyncMock(side_effect=sqlite3.OperationalError("locked")))
@@ -2301,7 +2311,8 @@ async def test_recovered_account_never_receives_old_accounts_real_outbox(tmp_pat
             assert not (await recovered.store.get())["account_switch_pending"]
             assert not (await adapter.pull_outbound(source.binding_id, {"limit": 10}))["items"]
             recovered.connection.send_private_message_segments.assert_not_awaited()
-            row = await host.ledger.run(lambda c: dict(c.execute("SELECT * FROM channel_outbox").fetchone()))
+            row = await host.ledger.run(lambda c: dict(c.execute(
+                "SELECT * FROM channel_outbox WHERE id=?", (item["outbox_id"],)).fetchone()))
             assert row["status"] == "expired" and row["lease_token"] == ""
         finally:
             await recovered.close()

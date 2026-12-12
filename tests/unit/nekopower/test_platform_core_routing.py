@@ -832,9 +832,11 @@ async def test_owner_unbind_retires_fenced_reply_without_losing_delivery_ack(tmp
         memory.owner = False
         assert await adapter.expire_outbox_for_owner_unbind(source.platform + ":owner") == 1
         if completion == "release":
-            await adapter.release_outbound_delivery(source.binding_id, item)
+            result = await adapter.release_outbound_delivery(source.binding_id, item)
         else:
-            await adapter.ack_outbound(source.binding_id, {**item, "status": completion, "external_msg_id": "sent"})
+            result = await adapter.ack_outbound(source.binding_id, {**item, "status": completion, "external_msg_id": "sent"})
+        assert result["ok"] is True
+        assert result["changed"] is (completion == "delivered")
         memory.owner = True
         adapter._clock = lambda: 9999999999.0
         assert not (await adapter.pull_outbound(source.binding_id, {"limit": 1}))["items"]

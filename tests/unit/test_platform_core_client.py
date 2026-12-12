@@ -644,8 +644,14 @@ async def test_omitted_video_limitations_are_scoped_away_from_attached_image(mon
     assert "For these attachments" not in rendered
 
 
-@pytest.mark.parametrize("completion", ["ok", "pending", "connect_error", "unstarted", "revoked"])
-async def test_pending_result_collection_is_bounded_read_only_and_never_replayed(monkeypatch, completion):
+@pytest.mark.parametrize(("completion", "reason"), [
+    ("ok", ""),
+    ("pending", "core_result_pending"),
+    ("connect_error", "core_delivery_unknown"),
+    ("unstarted", "session_busy"),
+    ("revoked", "owner_not_authorized"),
+])
+async def test_pending_result_collection_is_bounded_read_only_and_never_replayed(monkeypatch, completion, reason):
     pending = {"ok": False, "started": True, "text": "", "reason": "core_result_pending"}
     final = {
         "ok": {"ok": True, "started": True, "text": "cached reply", "reason": ""},
@@ -670,6 +676,7 @@ async def test_pending_result_collection_is_bounded_read_only_and_never_replayed
     assert result.tool_used and not result.fallback
     assert result.ok is (completion == "ok")
     assert result.text == ("cached reply" if completion == "ok" else "")
+    assert result.reason == reason
 
 
 @pytest.mark.parametrize("elapsed", [0, 61])

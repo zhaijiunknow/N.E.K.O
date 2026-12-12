@@ -1157,7 +1157,10 @@ def test_native_group_plaintext_does_not_require_markdown_permission(text, host)
     segments = [{"type": "text", "data": {"text": text}}]
     assert _run(connection.send_group_message_segments("group", segments,
         **({"markdown": False, "expand_cq": False, "raise_errors": True} if host else {}))) == "sent"
-    body = connection._http.posts()[-1][1]
+    posts = connection._http.posts()
+    assert len(posts) == 1
+    url, body = posts[0]
+    assert httpx.URL(url).path == "/v2/groups/group/messages"
     assert body.get("msg_type") == (0 if host else 2)
     if host:
         assert body["content"] == text and "markdown" not in body

@@ -49,7 +49,7 @@ async def test_qr_roundtrip_saves_redacted_credentials_and_connects(tmp_path):
     assert result["state"] == "completed"
     assert result["owner_binding"] == "bound"
     service.bridge.bind_qq_qr_owner.assert_awaited_once_with("qr-owner")
-    assert result["status"]["config"] == {"app_id": "987654", "sandbox": False, "auto_connect": False, "revision": 2}
+    assert result["status"]["config"] == {"app_id": "987654", "sandbox": False, "auto_connect": False, "revision": 3}
     assert "qr-only-secret" not in json.dumps(result)
     config = await service.store.get()
     assert config["client_secret"] == "qr-only-secret"
@@ -472,16 +472,47 @@ async def test_qr_attestation_endpoint_requires_service_signature(tmp_path, monk
         trust_store.reset_for_tests()
 
 
-async def test_qr_account_retirement_failure_does_not_save_new_credentials(tmp_path):
+async def test_qr_account_retirement_failure_preserves_intent_and_recovers_before_connect(tmp_path):
+    from nekopower.host.builtin_qq import PLATFORM, PLUGIN_ID
+
     service = await configured(tmp_path)
     mock_qr(service)
-    before = await service.store.get()
     qr = await service.qr_start(revision=1)
     service.bridge.bind_plugin_platform.side_effect = RuntimeError("retirement failed")
+    events = []
+
+    async def bind(plugin_id, platform, **kwargs):
+        config = await service.store.get()
+        events.append(("bind", plugin_id, platform, kwargs, config["account_switch_pending"]))
+
+    class CheckedConnection(Connection):
+        async def connect(self):
+            config = await service.store.get()
+            events.append(("connect", config["app_id"], config["account_switch_pending"]))
+            await super().connect()
+
+    service.factory = CheckedConnection
     try:
         with pytest.raises(RuntimeError, match="retirement failed"):
             await service.qr_poll(session_id=qr["session_id"])
-        assert await service.store.get() == before
-        assert service.task is None
+        config = await service.store.get()
+        assert config["app_id"] == "987654"
+        assert config["client_secret"] == "qr-only-secret"
+        assert config["account_switch_pending"] is True
+        assert service.task is None and events == []
+        # Keep QR ownership fail-closed: incomplete retirement does not bind it;
+        # connecting later is not a substitute for a fresh verified QR identity.
+        service.bridge.bind_qq_qr_owner.assert_not_awaited()
+        assert "user_openid" not in config
+        service.bridge.bind_plugin_platform.side_effect = bind
+        await service.start()
+        await until(lambda: service.state == "connected")
+        assert events == [
+            ("bind", PLUGIN_ID, PLATFORM, {"enabled": False, "retire_inbound": True}, True),
+            ("bind", PLUGIN_ID, PLATFORM, {}, False),
+            ("connect", "987654", False),
+        ]
+        assert (await service.store.get())["account_switch_pending"] is False
+        service.bridge.bind_qq_qr_owner.assert_not_awaited()
     finally:
         await service.close()
