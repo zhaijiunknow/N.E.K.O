@@ -98,7 +98,7 @@ from nekopower.host.paths import HostPaths
 from nekopower.host.platform_adapters import PlatformSource
 
 from nekopower.host.platform_input import (
-    restore_content,
+    normalize_attachments, normalize_reference, render_content, restore_content, resolve_reference,
 )
 
 logger = logging.getLogger(__name__)
@@ -2226,8 +2226,23 @@ class ExternalChannelAdapter:
             return {"accepted": False, "reason": "invalid_text"}
         raw_text = raw_text.strip()
         input_rejection = ("text_too_long" if len(raw_text) > int(settings.MESSENGER_INBOUND_MAX_CHARS) else "")
-        content = {}
-        text = raw_text if not input_rejection else ""
+        try:
+            attachments = normalize_attachments(payload.get("attachments"))
+            quoted_id = normalize_reference(payload.get("quoted_message_id"))
+            content = {}
+            if attachments or payload.get("quoted_message_id"):
+                content = {"version": 1, "text": raw_text, "attachments": attachments}
+                omitted = max(0, len(payload.get("attachments") or []) - len(attachments))
+                if omitted:
+                    content["omitted_attachments"] = omitted
+                if payload.get("quoted_message_id"):
+                    content["reference"] = {"message_id": quoted_id, "status": "unavailable"}
+            text = render_content(raw_text, content) if not input_rejection else ""
+        except ValueError as exc:
+            if str(exc) != "platform_content_too_long":
+                return {"accepted": False, "reason": str(exc)}
+            input_rejection = str(exc)
+            text = ""
         if not text and not input_rejection:
             return {"accepted": False, "reason": "empty_text"}
 
@@ -2420,6 +2435,18 @@ class ExternalChannelAdapter:
             ).fetchone()
             if existing is not None:
                 return int(existing["id"]), True, ""
+            if quoted_id:
+                # Resolve only after authorization, in the same transaction.
+                # Never fetch network context or recursively expand a quote.
+                content["reference"] = resolve_reference(
+                    conn, message_id=quoted_id, plugin_id=clean_plugin, platform=platform,
+                    chat_id=external_chat_id, chat_type=chat_type, channel_slug=channel_slug,
+                )
+                try:
+                    text = render_content(raw_text, content)
+                except ValueError:
+                    content["reference"] = {"message_id": quoted_id, "status": "unavailable"}
+                    text = render_content(raw_text, content)
             cur = conn.execute(
                 "INSERT INTO channel_messages "
                 "(channel_slug, plugin_id, platform, external_chat_id, external_message_id, direction, "
@@ -4111,7 +4138,7 @@ class ExternalChannelAdapter:
         except Exception:
             return False
 
-    async def authorize_owner_core(self, *, character, platform, sender_id, chat_id):
+    async def authorize_owner_core(self, *, character, platform, sender_id, chat_id, speech=None):
         """Check native binding, owner DM policy and character immediately before Core."""
         if not self._owner_core_enabled():
             return False
@@ -4157,6 +4184,10 @@ class ExternalChannelAdapter:
                 return None  # Required default lookup failed, not a confirmed reassignment.
             if (bound_character or default) != character:
                 return False
+            if speech:
+                from nekopower.host.platform_speech import persist_owner_speech_conn
+                return persist_owner_speech_conn(conn, speech, character=character,
+                    platform=platform, sender_id=sender_id, chat_id=chat_id)
             return True
 
         authorized = await self._ledger.run(work)
@@ -4549,17 +4580,159 @@ class ExternalChannelAdapter:
             return
         if not await self._pass_group_gate(plan):
             return
+        prepared_media = None
+        if plan.chat_type == "group" and not claim.interrupted and any(
+            (item.get("content") or {}).get("attachments") for item in claim.items
+        ):
+            if not await self._build_turn_policy(plan) or not await self._admit_media_policy(plan):
+                return
+            plan, prepared_media = await self._prepare_group_media(plan)
+            if plan is None:
+                return
         if not await self._build_turn_policy(plan):
             return
         turn = self._prepare_turn(plan)
         if not await self._admit_dialogue_turn(plan, turn):
             return
-        result = await self._execute_turn(plan, turn)
+        result = await self._execute_turn(plan, turn, prepared_media=prepared_media)
         if result is None:
             return
         await self._finish_turn(plan, turn, result)
 
+    async def _resolve_scoped_media(self, plan: _TurnPlan) -> tuple[list[dict[str, Any]], list] | None:
+        from nekopower.host.platform_core_client import resolve_batch_media
 
+        allow_images = True
+        capabilities = getattr(self._channels, "capabilities", None)
+        if callable(capabilities):
+            try:
+                caps = await capabilities(lanlan_name=plan.lanlan_name, channel_kind=plan.channel_kind,
+                                          session_key=plan.session_key)
+                allow_images = caps.get("supports_images") is True
+            except Exception:
+                allow_images = False
+        async def before_request():
+            if not self._owner_core_enabled():
+                await self._end_claim(plan.claim, OUTCOME_UNAUTHORIZED)
+                return False
+            authorized, live_policy, unavailable = await self._check_authorization_with_retry(
+                plugin_id=plan.plugin_id, platform=plan.platform, chat_type=plan.chat_type,
+                external_chat_id=plan.external_chat_id, peer_sender_id=plan.peer_sender_id,
+            )
+            if unavailable:
+                await self._retry_claim(plan.claim, "trust_store_unavailable", plan=plan)
+                return False
+            if not authorized or (live_policy and live_policy.get("lanlan_name")
+                                  and live_policy["lanlan_name"] != plan.lanlan_name):
+                await self._end_claim(plan.claim, OUTCOME_UNAUTHORIZED)
+                return False
+            # Authorization and signing can suspend. Rebuild governance last,
+            # without reserving the logical turn's budget during media admission.
+            if plan.chat_type == "group":
+                if not await self._build_turn_policy(plan) or not await self._admit_media_policy(plan):
+                    return False
+            # The master switch may close during any of the checks above.
+            if not self._owner_core_enabled():
+                await self._end_claim(plan.claim, OUTCOME_UNAUTHORIZED)
+                return False
+            return True
+
+        if not await before_request():
+            return None
+        batch = [dict(item) for item in plan.claim.items]
+        for item in batch:
+            saved = item.get("media_batch") or {}
+            content = dict(item.get("content") or {})
+            attachments = [dict(a) for a in content.get("attachments", [])]
+            if "transcriptions" in saved:
+                # Host-only successful ASR is keyed by the original attachment
+                # position. Reuse only those words; failed audio stays eligible.
+                item["transcriptions"] = dict(saved["transcriptions"])
+                for index, attachment in enumerate(attachments):
+                    words = saved["transcriptions"].get(str(index))
+                    if words and attachment.get("type") == "audio" and not attachment.get("transcript"):
+                        attachment["transcript"] = words
+            elif saved.get("speech"):
+                # Legacy rows lack attachment ownership. Never guess a mapping
+                # or contradict their saved words. Empty legacy speech is NOT a
+                # successful transcription and must retain its retry opportunity.
+                attachments = [a for a in attachments if a.get("type") != "audio"]
+            content["attachments"] = attachments
+            item["content"] = content
+        images = await resolve_batch_media(character=plan.lanlan_name, batch=batch, allow_images=allow_images,
+                                           before_request=before_request)
+        if images is None:
+            return None
+        for item in batch:
+            saved = item.get("media_batch") or {}
+            if saved.get("speech") and "transcriptions" not in saved:
+                item["speech"] = saved["speech"]
+                # Do not attach newly resolved positional state to legacy words.
+                item.pop("transcriptions", None)
+            elif "transcriptions" in item:
+                item["speech"] = [words for index, a in enumerate(item["content"]["attachments"])
+                                  if a.get("type") == "audio"
+                                  and (words := (a.get("transcript") or item["transcriptions"].get(str(index), "")).strip())]
+            if "speech" in item and "media_text" not in item:
+                from nekopower.host.platform_input import render_content
+                # Only unresolved attachments need the metadata-only disclaimer.
+                pending = [a for a in item["content"]["attachments"]
+                           if not (a.get("type") == "audio" and a.get("transcript"))]
+                item["media_text"] = render_content("", {"attachments": pending}) if pending else ""
+        return batch, images
+
+    async def _prepare_group_media(self, plan: _TurnPlan) -> tuple[_TurnPlan | None, tuple[list, list]]:
+        """Resolve before dialogue admission; defer whole overflowing messages atomically."""
+        claim = plan.claim
+        resolved = await self._resolve_scoped_media(plan)
+        if resolved is None:
+            return None, ([], [])
+        batch, images = resolved
+        fits = 0
+        for end in range(1, len(batch) + 1):
+            try:
+                self._render_incoming_section(batch[:end], chat_type=plan.chat_type,
+                                              platform=plan.platform, canonical_items=claim.items[:end])
+            except ValueError:
+                break
+            fits = end
+        # An individually oversized utterance gets its own explicit refusal, not
+        # a refusal for the valid messages behind it. Never clip canonical speech.
+        take = max(1, fits)
+        if take >= len(batch):
+            return plan, (batch, images)
+        context = {"id": claim.lease_token, "character": plan.lanlan_name, "mode": plan.respond_mode}
+        states = [{**context, **{key: item[key] for key in ("speech", "transcriptions") if key in item}}
+                  for item in batch]
+
+        def split(conn: sqlite3.Connection) -> None:
+            self._require_lease_conn(conn, claim)
+            for index, item in enumerate(claim.items):
+                conn.execute("UPDATE channel_messages SET media_batch_json = ? WHERE id = ?",
+                             (json.dumps(states[index], ensure_ascii=False), item["id"]))
+                if index >= take:
+                    # Tail rows no longer share the executing lease, so finishing
+                    # the prefix cannot close them as piggybacked notices.
+                    conn.execute(
+                        "UPDATE channel_messages SET status = 'pending', stage = '', lease_token = '', "
+                        "lease_host = '', next_attempt_at = 0, attempts = MAX(0, attempts - 1) WHERE id = ?",
+                        (item["id"],),
+                    )
+        await self._ledger.run(split)
+        for item, state in zip(claim.items, states):
+            item["media_batch"] = state
+        claim.items = claim.items[:take]
+        # Counts are transport metadata, never inferred from untrusted media text.
+        # Older Core responses without ownership metadata fail closed on images.
+        owned = all("media_image_count" in item or not (item.get("content") or {}).get("attachments")
+                    for item in batch[:take])
+        prefix_images = images[:sum(item.get("media_image_count", 0) for item in batch[:take])] if owned else []
+        # Rebuild anchors, actors and policy from the prefix *before* reserving
+        # dialogue budget. Live authorization is checked again after media I/O.
+        plan = await self._admit_claim(claim)
+        if plan is not None and not await self._pass_group_gate(plan):
+            plan = None
+        return plan, (batch[:take], prefix_images)
 
     async def _admit_claim(self, claim: _Claim) -> _TurnPlan | None:
         """Live authorization, character, respond mode and budget actors of the batch (T2 / T7a on refusal)."""
@@ -5172,7 +5345,39 @@ class ExternalChannelAdapter:
         )
         return turn
 
+    def _media_channel_authorized_conn(self, conn: sqlite3.Connection, plan: _TurnPlan) -> bool:
+        """Read binding, channel consent and character in the admission snapshot."""
+        row = conn.execute(
+            "SELECT p.chat_type, p.authorized, p.lanlan_name "
+            "FROM plugin_platform_bindings b JOIN channel_policies p ON p.platform = b.platform "
+            "WHERE b.plugin_id = ? AND b.platform = ? AND b.enabled = 1 AND p.external_chat_id = ?",
+            (plan.plugin_id, plan.platform, plan.external_chat_id),
+        ).fetchone()
+        return (row is not None and row["chat_type"] == plan.chat_type and bool(row["authorized"])
+                and (not row["lanlan_name"] or row["lanlan_name"] == plan.lanlan_name))
 
+    async def _admit_media_policy(self, plan: _TurnPlan) -> bool:
+        """Check dialogue consent before media I/O, without reserving the unsplit turn."""
+        if self._governance is None:
+            def work(conn):
+                self._require_lease_conn(conn, plan.claim)
+                if self._media_channel_authorized_conn(conn, plan):
+                    return True
+                self._close_claim_conn(conn, plan.claim, status=STATUS_DONE, outcome=OUTCOME_UNAUTHORIZED, plan=plan)
+                return False
+            return await self._ledger.run(work)
+        non_wake = [it for it in plan.claim.items if not it.get("is_system_wake")]
+        verdict, res = await self._admit_stage(
+            plan, action_kind="dialogue_turn", trust_tier=plan.trust_tier,
+            proposed_usage={}, approved=bool(non_wake) and all(it.get("turn_approved_by") for it in non_wake),
+            has_approval=any(it.get("turn_approved_by") or it.get("prefilter_approved_by") for it in non_wake),
+            start_executing=False, policy_only=True,
+        )
+        if verdict == "needs_approval":
+            await self._park_under_approval(
+                plan, action_kind="dialogue_turn", policy_id=str(getattr(res, "policy_id", "") or "")
+            )
+        return verdict == "allowed"
 
     async def _admit_dialogue_turn(self, plan: _TurnPlan, turn: _TurnRun) -> bool:
         """Dialogue admission: T5 into ``executing``, or T2 / T3 / T7a."""
@@ -5424,7 +5629,7 @@ class ExternalChannelAdapter:
             )
         ) else "scoped"
 
-    async def _execute_turn(self, plan: _TurnPlan, turn: _TurnRun) -> DialogueTurnResult | None:
+    async def _execute_turn(self, plan: _TurnPlan, turn: _TurnRun, *, prepared_media=None) -> DialogueTurnResult | None:
         """Run the dialogue turn (once more after a short pause if the session reported busy)."""
         policy = plan.policy
         # PROMPT-INTEGRATION: messenger.channel -- shared group/DM guidance,
@@ -5460,6 +5665,7 @@ class ExternalChannelAdapter:
                 return DialogueTurnResult(ok=False, fallback=False, tool_used=True,
                                           reason="core_delivery_unknown")
         use_live_core = backend == "core"
+        media_resolved = False
         accepts_usage_sink = False
         try:
             sig_params = inspect.signature(self._channels.run_dialogue_turn).parameters
@@ -5491,13 +5697,52 @@ class ExternalChannelAdapter:
                     turn.state["owner_only_reply"] = True
                     # ASR writeback can complete before a confirmed-unstarted
                     # busy result. Refresh hints even on this lease's short retry.
+                    def refreshed_speech(conn):
+                        self._require_lease_conn(conn, claim)
+                        return {int(row["id"]): restore_content(row["content_json"])
+                                for row in conn.execute(
+                                    "SELECT id,content_json FROM channel_messages WHERE lease_token=? AND status='running'",
+                                    (claim.lease_token,),
+                                )}
+                    latest = await self._ledger.run(refreshed_speech)
+                    for item in claim.items:
+                        stored = latest.get(item["id"], {}).get("host_audio_transcripts")
+                        if stored:
+                            item["content"] = {**(item.get("content") or {}), "host_audio_transcripts": stored}
                     result = await self._owner_core_turn(
                         character=plan.lanlan_name, platform=plan.platform,
                         sender_id=plan.peer_sender_id, chat_id=plan.external_chat_id,
                         batch=claim.items,
                     )
                 else:
-                    # A busy retry may outlive channel authorization.
+                    if not media_resolved and any(
+                        (item.get("content") or {}).get("attachments") for item in claim.items
+                    ):
+                        from utils.tokenize import count_tokens
+
+                        resolved = (prepared_media if prepared_media is not None
+                                    else await self._resolve_scoped_media(plan))
+                        if resolved is None:
+                            return None
+                        media_batch, media_images = resolved
+                        try:
+                            turn.incoming_section = self._render_incoming_section(
+                                media_batch, chat_type=plan.chat_type, platform=plan.platform,
+                                canonical_items=claim.items,
+                            )
+                        except ValueError:
+                            # No model has run. Deliver one durable, visible rejection
+                            # rather than silently finishing a whole voice batch.
+                            from config.prompts.prompts_platform_input import get_platform_input_too_long_reply
+                            from utils.language_utils import get_global_language_full
+                            turn.state["input_rejected"] = True
+                            return DialogueTurnResult(ok=True, fallback=True, reason="invalid_media_input",
+                                                      text=get_platform_input_too_long_reply(get_global_language_full()))
+                        turn.incoming_tokens = count_tokens(turn.incoming_section)
+                        if media_images:
+                            turn_call_kwargs["images"] = media_images
+                        media_resolved = True
+                    # Media I/O and a busy retry may outlive channel authorization.
                     authorized, live_policy, unavailable = await self._check_authorization_with_retry(
                         plugin_id=plan.plugin_id, platform=plan.platform,
                         chat_type=plan.chat_type, external_chat_id=plan.external_chat_id,

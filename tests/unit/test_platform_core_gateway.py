@@ -245,6 +245,142 @@ async def test_history_copy_does_not_duplicate_owner_fact_extraction_or_dispatch
                            {"role": "assistant", "content": "reply"}]) is None
 
 
+@pytest.mark.parametrize("retirement", [None, "session", "epoch"])
+@pytest.mark.parametrize("with_media", [False, True])
+@pytest.mark.parametrize("playback", ["idle", "active", "stale"])
+async def test_actual_core_text_ingress_reuses_session_and_callbacks(monkeypatch, with_media, playback, retirement):
+    from time import monotonic
+    from main_logic import core, public_knowledge, turn_context as tc
+    from tests.unit.test_core_game_route_memory_contract import (
+        _make_callback_media_manager, _make_offline_session_for_callback_media,
+    )
+    session = _make_offline_session_for_callback_media()
+    manager = _make_callback_media_manager(session)
+    manager._voice_playback_active = playback != "idle"
+    manager._voice_playback_started_ts = monotonic()
+    if playback == "stale":
+        manager._voice_playback_started_ts -= manager._VOICE_PLAYBACK_STALE_S + 1
+    manager._clear_tts_pipeline = AsyncMock(wraps=manager._clear_tts_pipeline)
+    manager.send_user_activity = AsyncMock(wraps=manager.send_user_activity)
+    manager._dialogue_ingress = DialogueIngress()
+    manager.input_mode = "text"
+    manager.memory_server_port = 1
+    manager.session_start_time = None
+    manager._finalize_turn_after_emit = AsyncMock()
+    manager._push_focus_thinking = AsyncMock()
+    manager._flush_ai_turn_text_to_tracker = lambda **kw: None
+    # Restore the real publisher, which the older harness stubs for media tests.
+    del manager.send_lanlan_response
+    manager.sync_message_queue = Queue()
+    session.is_idle = lambda: True
+    session.history = ["desktop earlier"]
+    monkeypatch.setattr(core, "aload_global_conversation_settings", AsyncMock(return_value={}))
+    monkeypatch.setattr(core, "dispatch_text_user_message", lambda *a: None)
+    monkeypatch.setattr(public_knowledge, "tool_available", lambda: False)
+    monkeypatch.setattr(tc, "_post_json", AsyncMock(return_value={}))
+    seen = []
+    canonical = "QQ text " * 100
+    from unittest.mock import Mock
+    manager._start_turn_context = Mock(wraps=manager._start_turn_context)
+
+    async def stream_text(text, **kwargs):
+        seen.append((list(session.history), current_platform_turn(manager)))
+        session.history.append(kwargs.get("history_replacement_text", text))
+        if kwargs.get("on_turn_committed"):
+            kwargs["on_turn_committed"]()
+        transcript = kwargs.get("input_transcript_callback")
+        if transcript:
+            await transcript(text)
+        reply = "reply to " + text
+        await manager.handle_text_data(reply, True)
+        session.history.append(reply)
+        await kwargs["response_done_callback"]()
+
+    session.stream_text = AsyncMock(side_effect=stream_text)
+    from tests.unit.test_core_game_route_memory_contract import _media_callback
+    callback = _media_callback("desktop agent finished", ["desktop-image"])
+    manager.pending_agent_callbacks = [callback]
+    manager._claim_agent_callbacks_for_llm = Mock(wraps=manager._claim_agent_callbacks_for_llm)
+    resolve = AsyncMock(return_value={"media_texts": [""], "transcripts": [[]], "guidance": "", "images": [{"data": "actual-pixels"}]})
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True), resolve_media=resolve)
+    contents = [{"text": canonical, "attachments": [{"type": "image", "url": "https://cdn.example/i"}]}] if with_media else []
+    manager._process_stream_input = AsyncMock(wraps=manager._process_stream_input)
+    if playback == "active":
+        assert session.is_idle()
+        blocked = await gateway.submit(request(text=canonical, contents=contents))
+        assert blocked == {"ok": False, "text": "", "reason": "session_busy", "started": False}
+        manager._process_stream_input.assert_not_awaited()
+        manager._clear_tts_pipeline.assert_not_awaited()
+        manager.send_user_activity.assert_not_awaited()
+        resolve.assert_not_awaited()
+        assert session.history == ["desktop earlier"]
+        manager._voice_playback_active = False
+    if retirement:
+        original_collect = manager._collect_turn_context
+        original_epoch = getattr(manager, "_user_session_abandon_epoch", 0)
+        successor = _make_offline_session_for_callback_media()
+        successor.stream_text = AsyncMock()
+
+        async def collect_then_retire(*args, **kwargs):
+            context = await original_collect(*args, **kwargs)
+            if retirement == "session":
+                manager.session = successor
+            else:
+                manager._user_session_abandon_epoch = original_epoch + 1
+            return context
+
+        manager._collect_turn_context = collect_then_retire
+        rejected = await gateway.submit(request(text=canonical, contents=contents))
+        assert rejected == {"ok": False, "text": "", "reason": "session_busy", "started": False}
+        session.stream_text.assert_not_awaited()
+        successor.stream_text.assert_not_awaited()
+        manager._finalize_turn_after_emit.assert_not_awaited()
+        assert session.history == ["desktop earlier"]
+        manager.session = session
+        manager._user_session_abandon_epoch = original_epoch
+        manager._collect_turn_context = original_collect
+        manager._clear_tts_pipeline.reset_mock()
+        manager.send_user_activity.reset_mock()
+    result = await gateway.submit(request(text=canonical, contents=contents))
+    assert not manager._voice_playback_active
+    manager._clear_tts_pipeline.assert_awaited_once()
+    manager.send_user_activity.assert_awaited_once()
+    assert result["ok"] and result["started"]
+    assert session.stream_text.call_args.kwargs["history_replacement_text"].strip() == canonical.strip()
+    assert manager.pending_agent_callbacks == [callback]
+    manager._claim_agent_callbacks_for_llm.assert_not_called()
+    assert not session.stream_text.call_args.kwargs.get("system_prefix_images")
+    assert manager._start_turn_context.call_args.args[0].strip() == canonical.strip()
+    assert result["text"].replace("\n", "").strip() == ("reply to " + canonical.strip())
+    if with_media:
+        assert session.stream_text.call_args.kwargs["turn_images"] == ["actual-pixels"]
+    else:
+        assert "turn_images" not in session.stream_text.call_args.kwargs
+    assert not session._pending_images
+    assert manager.session is session
+    assert seen[0][0] == ["desktop earlier"] and seen[0][1] is not None
+    # Reusing the actual platform request id/source on desktop is not trust.
+    # Only the request-local bound platform context may bypass the 500-char scrub.
+    forged_id = manager._process_stream_input.call_args.args[0]["request_id"]
+    assert forged_id.startswith("platform:")
+    assert session.stream_text.call_args.kwargs["consume_pending_images"] is False
+    dirty_memory = "desktop\x00 " + "after " * 150
+    await manager.stream_data({"input_type": "text", "data": "desktop after", "request_id": forged_id,
+                               "source": "platform_owner", "memory_text": dirty_memory})
+    assert session.stream_text.await_count == 2
+    cleaned = manager._clean_frontend_memory_text(dirty_memory)
+    assert len(cleaned) == 500 and "\x00" not in cleaned
+    assert session.stream_text.call_args.kwargs["history_replacement_text"] == cleaned
+    manager._claim_agent_callbacks_for_llm.assert_called_once()
+    assert manager.pending_agent_callbacks == []
+    assert session.stream_text.call_args.kwargs["system_prefix_images"] == ["desktop-image"]
+    assert [text.replace("\n", "").strip() for text in seen[1][0]] == ["desktop earlier", canonical.strip(), "reply to " + canonical.strip()]
+    assert "turn_images" not in session.stream_text.call_args.kwargs
+    assert not session._pending_images
+    assert seen[1][1] is None
+    messages = list(manager.sync_message_queue.queue)
+    assert any(m.get("data", {}).get("metadata", {}).get("source") == "platform_owner"
+               for m in messages if isinstance(m.get("data"), dict))
 
 
 async def test_trust_temporarily_unavailable_can_retry_without_generation():
@@ -406,14 +542,96 @@ async def test_authority_transport_failure_is_unavailable_not_revocation(monkeyp
     post.assert_awaited_once()
 
 
+async def test_media_identity_and_revocation_are_rechecked():
+    manager = Manager()
+    auth = AsyncMock(return_value=True)
+    async def resolve(*args):
+        auth.return_value = False
+        return {"media_texts": ["secret"], "transcripts": [[]], "guidance": "", "images": [{"data": "pixels"}]}
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, auth, resolve_media=resolve)
+    result = await gateway.submit(request(contents=[{"attachments": [{"type": "image"}]}]))
+    assert result["reason"] == "owner_not_authorized" and not result["started"]
+    assert manager.calls == 0 and manager.history == ["desktop earlier"]
 
 
+async def test_media_fingerprint_prevents_changed_attachment_replay():
+    manager = Manager()
+    resolve = AsyncMock(return_value={"media_texts": ["voice"], "transcripts": [["voice"]], "guidance": "", "images": []})
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True), resolve_media=resolve)
+    contents = [{"attachments": [{"type": "audio", "url": "https://cdn.example/a"}]}]
+    assert (await gateway.submit(request(contents=contents)))["ok"]
+    assert (await gateway.submit(request(contents=contents)))["ok"]
+    assert resolve.await_count == manager.calls == 1
+    changed = [{"attachments": [{"type": "audio", "url": "https://cdn.example/b"}]}]
+    assert (await gateway.submit(request(contents=changed)))["reason"] == "request_conflict"
 
 
+async def test_media_route_requires_service_proof_and_has_no_dialogue(monkeypatch):
+    from config import nekopower_settings as settings
+    from main_routers import platform_dialogue_router as routes
+    from utils.instance_access import internal_service_proof, INTERNAL_SERVICE_HEADER
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.state.platform_media_resolver = SimpleNamespace(resolve=AsyncMock(return_value={"media_texts": [], "transcripts": [], "guidance": "", "images": []}))
+    monkeypatch.setattr(routes, "instance_key", lambda: "test-key")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:48911") as client:
+        body = {"character": "cat", "contents": [{"text": "x"}]}
+        assert (await client.post("/internal/platform/media", json=body)).status_code == 403
+        proof = internal_service_proof("test-key", "POST", "/internal/platform/media", port=48911)
+        response = await client.post("/internal/platform/media", json=body, headers={INTERNAL_SERVICE_HEADER: proof})
+        assert response.status_code == 200
+    app.state.platform_media_resolver.resolve.assert_awaited_once_with("cat", [{"text": "x"}], allow_images=True, image_offset=0,
+        byte_budget=settings.PLATFORM_MEDIA_BATCH_BYTES, text_budget=settings.PLATFORM_MEDIA_TEXT_CHARS)
+    assert not hasattr(app.state, "platform_dialogue_gateway")
 
 
+async def test_voice_transcript_reaches_shared_core_without_unreadable_fallback():
+    from config.prompts.prompts_platform_input import PLATFORM_AUDIO_GUIDANCE
+    from nekopower.host.platform_input import render_content
+    from utils.platform_media import PlatformMediaResolver
+
+    content = {"text": "", "attachments": [{"type": "audio", "name": "voice.amr",
+               "transcript": "Can you hear me?", "url": "https://example.com/secret"}]}
+    fallback = render_content("", content)
+    download, transcribe = AsyncMock(), AsyncMock()
+    resolver = PlatformMediaResolver(transcribe, downloader=download)
+    manager = Manager()
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+                                    resolve_media=resolver.resolve)
+    result = await gateway.submit(request(text=fallback, contents=[content]))
+    assert result["ok"] and manager.calls == 1
+    turn = manager.history[-1]
+    assert PLATFORM_AUDIO_GUIDANCE in turn and "Can you hear me?" in turn
+    assert '"body_status": "platform_transcript"' in turn
+    assert "NOT been downloaded or read" not in turn and '"body_status": "not_read"' not in turn
+    assert "https://example.com/secret" not in turn
+    assert manager.history[0] == "desktop earlier"
+    download.assert_not_awaited()
+    transcribe.assert_not_awaited()
 
 
+async def test_preparation_does_not_reserve_desktop_lane_and_rechecks_epoch():
+    manager = Manager()
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def resolve(*args):
+        entered.set()
+        await release.wait()
+        return {"guidance": "", "media_texts": ["voice"], "transcripts": [["voice"]], "images": []}
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True), resolve_media=resolve)
+    task = asyncio.create_task(gateway.submit(request(contents=[{"text": "original"}])))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert manager._dialogue_ingress.platform_waiters == 0
+        async with manager._dialogue_ingress.desktop():
+            manager._user_session_abandon_epoch = 1
+        release.set()
+        assert (await asyncio.wait_for(task, 2))["reason"] == "session_busy"
+        assert manager.calls == 0
+        assert len(gateway.entries) == 1
+        assert all(gateway._confirmed_unstarted(e[1]) for e in gateway.entries.values())
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_startup_failure_is_retryable_with_cached_nonexecution_proof():
@@ -443,6 +661,19 @@ async def test_failed_started_turn_finalizes_after_context_reset():
     assert finalized_contexts == [None]
 
 
+async def test_canonical_platform_history_is_not_media_guidance():
+    manager = Manager()
+    original = manager._process_stream_input
+    received = []
+    async def capture(message):
+        received.append(message)
+        await original(message)
+    manager._process_stream_input = capture
+    media = AsyncMock(return_value={"guidance": "SECRET GUIDANCE", "media_texts": ["JSON annotations"], "transcripts": [[]], "images": []})
+    text = "original words " * 100
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True), resolve_media=media)
+    assert (await gateway.submit(request(contents=[{"text": text}])))["ok"]
+    assert received[0]["memory_text"] == text.strip()
 
 
 @pytest.mark.parametrize("abandon", [False, True])
@@ -574,8 +805,45 @@ async def test_live_frames_do_not_fill_backlog_after_platform_releases():
     manager.send_status.assert_not_awaited()
 
 
+async def test_media_preserves_long_body_and_structured_speech_in_history():
+    from utils.platform_media import PlatformMediaResolver
+    from utils.tokenize import count_tokens
+    body = "a " * 6000 + "FINAL QUESTION?"
+    assert count_tokens(body) > 4000
+    contents = [{"text": body, "attachments": [
+        {"type": "audio", "transcript": "Can you hear me?"},
+        {"type": "file", "name": "private.txt", "url": "https://example.com/secret"}]}]
+    resolver = PlatformMediaResolver(AsyncMock(), downloader=AsyncMock(return_value=b"FILE BODY IS NOT SPEECH"))
+    manager = Manager()
+    original = manager._process_stream_input
+    captured = []
+    async def process(message):
+        captured.append(message)
+        await original(message)
+    manager._process_stream_input = process
+    result = await OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+                                        resolve_media=resolver.resolve).submit(request(text=body, contents=contents))
+    assert result["ok"]
+    message = captured[0]
+    assert body in message["data"]
+    assert message["memory_text"] == body + "\nCan you hear me?"
+    assert "FILE BODY IS NOT SPEECH" in message["data"]
+    assert "secret" not in message["memory_text"]
 
 
+async def test_voice_only_history_uses_transcript_not_attachment_placeholder():
+    from utils.platform_media import PlatformMediaResolver
+    manager = Manager()
+    original = manager._process_stream_input
+    captured = []
+    async def process(message):
+        captured.append(message)
+        await original(message)
+    manager._process_stream_input = process
+    result = await OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=PlatformMediaResolver(AsyncMock()).resolve).submit(request(
+            contents=[{"attachments": [{"type": "audio", "transcript": "Can you hear me?"}]}]))
+    assert result["ok"] and captured[0]["memory_text"] == "Can you hear me?"
 
 
 @pytest.mark.parametrize("verdict", [False, None])
@@ -637,6 +905,20 @@ async def test_discarded_platform_output_cannot_survive_empty_retry(monkeypatch,
         assert "".join(output.parts) == retry_text
 
 
+async def test_malformed_media_does_not_archive_unseen_transcript():
+    manager = Manager()
+    original = manager._process_stream_input
+    received = []
+    async def capture(message):
+        received.append(message)
+        await original(message)
+    manager._process_stream_input = capture
+    media = AsyncMock(return_value={"transcripts": [["unseen speech"]],
+        "media_texts": [], "guidance": "", "images": [{}]})
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True), resolve_media=media)
+    result = await gateway.submit(request(text="typed words", contents=[{"text": "typed words"}]))
+    assert result["ok"]
+    assert received[0]["data"] == received[0]["memory_text"] == "typed words"
 
 
 async def test_queued_desktop_text_interrupts_started_reply_without_reordering_images(monkeypatch):
@@ -734,6 +1016,24 @@ async def test_cancelled_desktop_queue_holds_lane_until_children_stop():
                 task.cancel()
         await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 2)
 
+@pytest.mark.parametrize("contents", [
+    [{"attachments": [{"type": "audio", "transcript": "I like tea"}]}, {"text": "Correction: I like coffee"}],
+    [{"text": "I like tea"}, {"attachments": [{"type": "audio", "transcript": "Correction: I like coffee"}]}],
+])
+async def test_voice_and_text_preserve_message_order(contents):
+    from utils.platform_media import PlatformMediaResolver
+    manager = Manager()
+    original = manager._process_stream_input
+    captured = []
+    async def process(message):
+        captured.append(message)
+        await original(message)
+    manager._process_stream_input = process
+    result = await OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=PlatformMediaResolver(AsyncMock()).resolve).submit(request(contents=contents))
+    assert result["ok"]
+    assert captured[0]["memory_text"] == "I like tea\nCorrection: I like coffee"
+    assert captured[0]["data"].startswith(captured[0]["memory_text"])
 
 
 @pytest.mark.parametrize("canonical", ["Yes, that one", ""])
@@ -827,8 +1127,55 @@ async def test_completed_reply_survives_desktop_finalize_failure(monkeypatch, fa
     assert manager.calls == 1
 
 
+async def test_media_failure_keeps_supplied_speech_in_order_without_evidence():
+    manager = Manager()
+    manager._process_stream_input = AsyncMock(wraps=manager._process_stream_input)
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=AsyncMock(side_effect=RuntimeError("unavailable")))
+    contents = [
+        {"text": "", "attachments": [{"type": "audio", "transcript": "I like tea"}]},
+        {"text": "Correction, coffee", "reference": {"text": "not my words"},
+         "attachments": [{"type": "file", "transcript": "not speech"}]},
+    ]
+    assert (await gateway.submit(request(contents=contents, memory_text="Correction, coffee")))["ok"]
+    message = manager._process_stream_input.call_args.args[0]
+    assert message["memory_text"] == "I like tea\nCorrection, coffee"
 
 
+async def test_recovered_media_waiter_can_retry_confirmed_unstarted_turn():
+    manager = Manager()
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def resolve(*args):
+        entered.set()
+        await release.wait()
+        return {"guidance": "", "media_texts": [], "transcripts": [[]], "images": []}
+    auth = AsyncMock(return_value=True)
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, auth, resolve_media=resolve)
+    original = request(contents=[{"text": "QQ text"}])
+    first = asyncio.create_task(gateway.submit(original))
+    recovered = None
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        recovered = asyncio.create_task(gateway.submit(replace(original, recover_only=True)))
+        # Both submitters must have reached the same shielded Core task.
+        await asyncio.sleep(0)
+        # Two submitters plus the fresh pre-media authorization check.
+        assert auth.await_count == 3
+        assert len(gateway.entries) == 1
+        manager.is_hot_swap_imminent = True
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(first, recovered), 2)
+        assert all(r["reason"] == "session_busy" and not r["started"] for r in results)
+        assert manager.calls == 0
+        manager.is_hot_swap_imminent = False
+        results = await asyncio.gather(*(gateway.submit(replace(original, recover_only=True)) for _ in range(2)))
+        assert all(r["ok"] for r in results), results
+        assert results[0] == results[1]
+        assert manager.calls == 1
+        assert manager.history == ["desktop earlier", "QQ text"]
+    finally:
+        release.set()
+        await asyncio.gather(first, *([recovered] if recovered else []), return_exceptions=True)
 
 
 async def test_unstarted_proof_is_bounded_and_eviction_never_allows_replay(monkeypatch):
@@ -859,6 +1206,23 @@ async def test_unstarted_recovery_still_checks_expiry(monkeypatch):
     assert manager.calls == 0
 
 
+@pytest.mark.parametrize("recover_only", [False, True])
+async def test_confirmed_unstarted_request_accepts_updated_content_once(recover_only):
+    manager = Manager()
+    manager.is_hot_swap_imminent = True
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True))
+    gateway.resolve_media = AsyncMock(return_value={"transcripts": [[]], "images": []})
+    original = request(contents=[{"text": "QQ text", "owner_verification_pending": True}])
+    result = await gateway.submit(original)
+    assert result["reason"] == "session_busy" and not result["started"]
+    manager.is_hot_swap_imminent = False
+    updated = replace(original, contents=[{"text": "QQ text"}], recover_only=recover_only)
+    results = await asyncio.gather(*(gateway.submit(updated) for _ in range(3)))
+    assert all(r["ok"] for r in results), results
+    assert manager.calls == 1
+    assert (await gateway.submit(original))["reason"] == "request_conflict"
+    assert await gateway.submit(updated) == results[0]
+    assert manager.calls == 1
 
 
 async def test_unstarted_replacement_rejects_different_content_while_in_flight():
@@ -888,24 +1252,299 @@ async def test_unstarted_replacement_rejects_different_content_while_in_flight()
     assert result["ok"] and manager.calls == 1
 
 
+@pytest.mark.parametrize("limit", ["count", "deadline", "text_exhausted", "text_truncated"])
+async def test_supplied_speech_survives_media_budgets_in_core_and_history(monkeypatch, limit):
+    from config import nekopower_settings as settings
+    from utils.platform_media import PlatformMediaResolver
+
+    if limit == "deadline":
+        monkeypatch.setattr(settings, "PLATFORM_MEDIA_RESOLVE_SECONDS", 0)
+    elif limit.startswith("text_"):
+        monkeypatch.setattr(settings, "PLATFORM_MEDIA_TEXT_CHARS", 0 if limit == "text_exhausted" else 4)
+    contents = [
+        {"text": "First caption", "attachments": [
+            {"type": "audio", "transcript": f"  Earlier speech {i}  "} for i in range(8)
+        ]},
+        {"text": "Correction", "attachments": [
+            {"type": "audio", "transcript": "  I now prefer coffee  "},
+        ], "reference": {"text": "Third party words"}},
+    ]
+    expected = "\n".join(["First caption", *[f"Earlier speech {i}" for i in range(8)],
+                           "Correction", "I now prefer coffee"])
+    manager = Manager()
+    original = manager._process_stream_input
+    captured = []
+
+    async def process(message):
+        captured.append(message)
+        await original(message)
+
+    manager._process_stream_input = process
+    downloader, transcriber = AsyncMock(), AsyncMock()
+    resolver = PlatformMediaResolver(transcriber, downloader=downloader)
+    result = await OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=resolver.resolve).submit(request(contents=contents))
+    assert result["ok"]
+    assert captured[0]["memory_text"] == expected
+    assert captured[0]["data"].startswith(expected)
+    downloader.assert_not_awaited()
+    transcriber.assert_not_awaited()
 
 
+async def test_durable_host_speech_reused_after_media_cache_loss():
+    from utils.platform_media import PlatformMediaResolver
+    manager = Manager()
+    download = AsyncMock(side_effect=AssertionError("expired voice must not be downloaded"))
+    transcribe = AsyncMock(side_effect=AssertionError("ASR must not run twice"))
+    resolver = PlatformMediaResolver(transcribe, downloader=download)
+    persist = AsyncMock(return_value=True)
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=resolver.resolve, persist_speech=persist)
+    content = {"text": "body", "attachments": [{"type": "audio", "url": "expired"}]}
+    result = await gateway.submit(request(contents=[content], message_ids=[1], stored_transcriptions=[{"0": "original speech"}]))
+    assert result["ok"] and manager.calls == 1
+    assert "original speech" in manager.history[-1]
+    download.assert_not_awaited()
+    transcribe.assert_not_awaited()
+    persist.assert_awaited_once()
+    assert "transcript" not in content["attachments"][0]
 
 
+async def test_unverified_stored_speech_never_reaches_resolver_or_core():
+    manager = Manager()
+    resolve = AsyncMock()
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=resolve, persist_speech=AsyncMock(return_value=False))
+    result = await gateway.submit(request(contents=[{"attachments": [{"type": "audio"}]}],
+                                           message_ids=[1], stored_transcriptions=[{"0": "unverified"}]))
+    assert result["reason"] == "session_busy" and manager.calls == 0
+    resolve.assert_not_awaited()
 
 
+@pytest.mark.parametrize("oversize", [False, True])
+async def test_verified_speech_survives_resolver_rejection(monkeypatch, oversize):
+    from config import nekopower_settings as settings
+    from utils.platform_media import PlatformMediaResolver
+    from utils.platform_content import platform_content_fingerprint
+    speech = "s" * (settings.PLATFORM_CORE_MAX_TEXT_CHARS + 1 if oversize else 3000)
+    content = {"text": "body", "attachments": [{"type": "audio", "url": "expired", "name": "x" * 65000}]}
+    fingerprint = platform_content_fingerprint(content)
+    manager = Manager()
+    capture = AsyncMock(wraps=manager._process_stream_input)
+    manager._process_stream_input = capture
+    resolver = PlatformMediaResolver(AsyncMock(), downloader=AsyncMock())
+    result = await OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=resolver.resolve, persist_speech=AsyncMock(return_value=True)).submit(
+            request(contents=[content], message_ids=[1], stored_transcriptions=[{"0": speech}]))
+    assert platform_content_fingerprint(content) == fingerprint
+    assert "transcript" not in content["attachments"][0]
+    if oversize:
+        assert result["reason"] == "invalid_core_input" and manager.calls == 0
+    else:
+        assert result["ok"]
+        message = capture.await_args.args[0]
+        assert message["memory_text"] == "body\n" + speech
+        assert message["data"].startswith("body\n")
+        assert message["data"].count(speech) == 1
 
 
+@pytest.mark.parametrize("failure", ["media_busy", "platform_content_too_long"])
+@pytest.mark.parametrize("speech_kind", ["none", "platform", "stored"])
+async def test_media_failure_preserves_quote_and_unread_context_without_archiving_it(failure, speech_kind):
+    import copy
+    from config.prompts.prompts_platform_input import PLATFORM_CONTENT_LIMITATION
+    from nekopower.host.platform_input import render_content
+    from utils.platform_content import platform_content_fingerprint
+
+    contents = [
+        {"text": "First question", "attachments": []},
+        {"text": "Correction, explain this quote", "reference": {
+            "text": "Someone else's claim", "sender_name": "Other speaker", "status": "resolved"},
+         "attachments": [{"type": "file", "name": "unread.pdf"}, {"type": "image", "name": "unseen.png"}]},
+    ]
+    if speech_kind != "none":
+        contents[0]["attachments"] = [{"type": "audio", "name": "voice.silk"}]
+        if speech_kind == "platform":
+            contents[0]["attachments"][0]["transcript"] = "Earlier recognized speech"
+    before = copy.deepcopy(contents)
+    fingerprints = [platform_content_fingerprint(c) for c in contents]
+    host_text = "\n".join(render_content(c["text"], c) for c in contents)
+    stored = [{"0": "Earlier recognized speech"}, {}] if speech_kind == "stored" else []
+    manager = Manager()
+    manager._process_stream_input = AsyncMock(wraps=manager._process_stream_input)
+    persist = AsyncMock(return_value=True)
+    resolver = AsyncMock(side_effect=ValueError(failure))
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+                                   resolve_media=resolver, persist_speech=persist)
+    result = await gateway.submit(request(text=host_text, contents=contents, message_ids=[1, 2],
+                                          stored_transcriptions=stored))
+    assert result["ok"] and manager.calls == 1
+    message = manager._process_stream_input.await_args.args[0]
+    expected = "First question\n" + ("Earlier recognized speech\n" if speech_kind != "none" else "")
+    expected += "Correction, explain this quote"
+    assert message["memory_text"] == expected
+    assert message["data"].count("First question") == 1
+    assert message["data"].count("Correction, explain this quote") == 1
+    if speech_kind != "none":
+        assert message["data"].count("Earlier recognized speech") == 1
+        assert message["data"].index("First question") < message["data"].index("Earlier recognized speech")
+        assert message["data"].index("Earlier recognized speech") < message["data"].index("Correction, explain this quote")
+    else:
+        assert message["data"] == host_text
+    assert PLATFORM_CONTENT_LIMITATION in message["data"]
+    assert '"body_status": "not_read"' in message["data"]
+    assert "Someone else's claim" in message["data"] and "Other speaker" in message["data"]
+    assert all(text not in message["memory_text"] for text in ("Someone else's claim", "unread.pdf", "unseen.png"))
+    assert contents == before
+    assert [platform_content_fingerprint(c) for c in contents] == fingerprints
+    assert persist.await_count == (1 if speech_kind == "stored" else 0)
 
 
+async def test_unstarted_busy_retry_recovers_failed_audio_without_retranscribing_success():
+    from utils import platform_media as media
+    from tests.unit.test_platform_media_understanding import wav
+    manager = Manager()
+    attempts = []
+    async def download(url, **kwargs):
+        attempts.append(url)
+        if url == "later" and attempts.count("later") == 1:
+            manager.input_mode = "audio"  # Desktop took the lane while extraction awaited I/O.
+            raise media.MediaNotReadError("media_http_error")
+        return wav()
+    transcribe = AsyncMock(side_effect=["saved first words", "recovered second words"])
+    resolver = media.PlatformMediaResolver(transcribe, downloader=download)
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True), resolve_media=resolver.resolve)
+    req = request(contents=[{"text": "voice", "attachments": [
+        {"type": "audio", "url": "first"}, {"type": "audio", "url": "later"}]}])
+    first = await gateway.submit(req)
+    assert first["reason"] == "session_busy" and not first["started"] and manager.calls == 0
+    manager.input_mode = "text"
+    second = await gateway.submit(req)
+    assert second["ok"] and manager.calls == 1
+    assert attempts == ["first", "later", "later"] and transcribe.await_count == 2
+    assert "saved first words" in manager.history[-1] and "recovered second words" in manager.history[-1]
+    assert await gateway.submit(req) == second
+    assert attempts == ["first", "later", "later"] and manager.calls == 1
 
 
+async def test_busy_retry_with_durable_speech_reuses_original_image_identity():
+    import copy
+    from utils import platform_media as media
+    from tests.unit.test_platform_media_understanding import wav, png
+    manager = Manager()
+    capture = AsyncMock(wraps=manager._process_stream_input)
+    manager._process_stream_input = capture
+    attempts, stored = [], [{}]
+    contents = [{"text": "question", "attachments": [
+        {"type": "image", "url": "picture"}, {"type": "audio", "url": "first"},
+        {"type": "audio", "url": "later"}]}]
+    original = copy.deepcopy(contents)
+    async def download(url, **kwargs):
+        attempts.append(url)
+        if url == "picture":
+            if attempts.count(url) > 1:
+                raise media.MediaNotReadError("media_http_error")
+            return png()
+        if url == "later" and attempts.count(url) == 1:
+            manager.input_mode = "audio"
+            raise media.MediaNotReadError("media_http_error")
+        return wav()
+    async def persist(req, words):
+        assert req.contents == original
+        for target, values in zip(stored, words):
+            for index, speech in values.items():
+                assert index not in target or target[index] == speech
+                target[index] = speech
+        return True
+    transcribe = AsyncMock(side_effect=["saved words", "recovered words"])
+    resolver = media.PlatformMediaResolver(transcribe, downloader=download)
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=resolver.resolve, persist_speech=persist)
+    req = request(contents=contents, message_ids=[1])
+    first = await gateway.submit(req)
+    assert first["reason"] == "session_busy" and not first["started"]
+    assert stored == [{"1": "saved words"}]
+    manager.input_mode = "text"
+    retry = replace(req, stored_transcriptions=copy.deepcopy(stored))
+    second = await gateway.submit(retry)
+    assert second["ok"] and manager.calls == 1
+    assert attempts == ["picture", "first", "later", "later"]
+    assert capture.await_args.args[0]["platform_images"]
+    assert capture.await_args.args[0]["memory_text"] == "question\nsaved words\nrecovered words"
+    assert contents == original and transcribe.await_count == 2
+    assert await gateway.submit(retry) == second
+    assert attempts == ["picture", "first", "later", "later"]
 
 
+async def test_shared_cache_seeded_by_verified_speech_persists_each_inbound_row():
+    import copy
+    from utils import platform_media as media
+    from tests.unit.test_platform_media_understanding import wav
+    manager = Manager()
+    stored = {1: {}, 2: {}}
+    contents = [{"text": "voice", "attachments": [{"type": "audio", "url": "same-voice"}]}]
+    original = copy.deepcopy(contents)
+    async def persist(req, words):
+        stored[req.message_ids[0]].update(words[0])
+        if req.message_ids[0] == 1 and not req.stored_transcriptions:
+            manager.input_mode = "audio"
+        return True
+    download = AsyncMock(return_value=wav())
+    transcribe = AsyncMock(return_value="remember these words")
+    resolver = media.PlatformMediaResolver(transcribe, downloader=download)
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=resolver.resolve, persist_speech=persist)
+    first = request(contents=contents, message_ids=[1])
+    assert (await gateway.submit(first))["reason"] == "session_busy"
+    assert stored[1] == {"0": "remember these words"}
+    # Simulate expiration, then repopulate the shared cache from Host-verified ASR.
+    resolver.entries.clear()
+    manager.input_mode = "text"
+    assert (await gateway.submit(replace(first, stored_transcriptions=[dict(stored[1])])))["ok"]
+    cached_task = next(iter(resolver.entries.values()))[0]
+    second = replace(first, request_id="event2", message_ids=[2])
+    assert (await gateway.submit(second))["ok"]
+    assert next(iter(resolver.entries.values()))[0] is cached_task
+    assert stored[2] == stored[1] and "remember these words" in manager.history[-1]
+    assert download.await_count == transcribe.await_count == 1 and contents == original
 
 
+@pytest.mark.parametrize("size", [16001, 32000])
+async def test_oversized_asr_is_terminal_before_host_writeback(size):
+    manager = Manager()
+    words = "x" * size
+    resolve = AsyncMock(return_value={"transcriptions": [{"0": words}], "transcripts": [[words]],
+        "media_texts": [""], "images": [], "guidance": ""})
+    persist = AsyncMock(return_value=True)
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=resolve, persist_speech=persist)
+    result = await gateway.submit(request(contents=[{"attachments": [{"type": "audio", "url": "voice"}]}]))
+    assert result["reason"] == "invalid_core_input" and not result["started"]
+    persist.assert_not_awaited()
+    assert manager.calls == 0
 
 
+async def test_gateway_uses_durable_speech_over_conflicting_shared_cache():
+    from tests.unit.test_platform_media_understanding import wav
+    from utils.platform_media import PlatformMediaResolver
+    downloader = AsyncMock(return_value=wav())
+    transcribe = AsyncMock(return_value="fresh different ASR")
+    resolver = PlatformMediaResolver(transcribe, downloader=downloader)
+    contents = [{"attachments": [{"type": "audio", "url": "voice"}]}]
+    await resolver.resolve("cat", contents)
+    manager = Manager()
+    persist = AsyncMock(return_value=True)
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=resolver.resolve, persist_speech=persist)
+    result = await gateway.submit(request(contents=contents, message_ids=[1],
+        stored_transcriptions=[{"0": "durable original ASR"}]))
+    assert result["ok"]
+    assert "durable original ASR" in manager.history[-1] and "fresh different ASR" not in manager.history[-1]
+    # The existing hint is authenticated once; no conflicting fresh write follows.
+    persist.assert_awaited_once()
+    assert persist.await_args.args[1] == [{"0": "durable original ASR"}]
+    transcribe.assert_awaited_once()
+    downloader.assert_awaited_once()
 
 
 async def test_host_settles_invalid_core_input_without_retry_and_accepts_next_message(tmp_path):
@@ -929,12 +1568,106 @@ async def test_host_settles_invalid_core_input_without_retry_and_accepts_next_me
         assert len(rows) == 1 and json.loads(rows[0]["payload_json"])["text"] == "next reply"
 
 
+@pytest.mark.parametrize("status", [422, 503])
+async def test_speech_writeback_validation_is_distinct_from_unavailability(monkeypatch, status):
+    from main_routers import platform_dialogue_router as routes
+    from main_logic.platform_gateway import PlatformSpeechValidationError
+    monkeypatch.setattr(routes, "instance_key", lambda: "test-instance-key")
+    response = httpx.Response(status, json={"detail": "private provider details"},
+                              request=httpx.Request("POST", "http://test/trust"))
+    post = AsyncMock(return_value=response)
+    monkeypatch.setattr(routes, "get_internal_http_client", lambda: SimpleNamespace(post=post))
+    if status == 422:
+        with pytest.raises(PlatformSpeechValidationError, match="^invalid_platform_speech$"):
+            await routes._authorize(request(), speech=[{"transcripts": {"0": "words"}}])
+    else:
+        assert await routes._authorize(request(), speech=[{"transcripts": {"0": "words"}}]) is None
+    post.assert_awaited_once()
 
 
+@pytest.mark.parametrize("stored", [False, True])
+async def test_host_speech_validation_failure_ends_turn_without_generation(stored):
+    from main_logic.platform_gateway import PlatformSpeechValidationError
+    manager = Manager()
+    resolve = AsyncMock(return_value={"transcriptions": [{"0": "words"}], "transcripts": [["words"]],
+        "media_texts": [""], "images": [], "guidance": ""})
+    persist = AsyncMock(side_effect=PlatformSpeechValidationError("invalid_platform_speech"))
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=resolve, persist_speech=persist)
+    result = await gateway.submit(request(contents=[{"attachments": [{"type": "audio"}]}], message_ids=[1],
+        stored_transcriptions=[{"0": "words"}] if stored else []))
+    assert result["reason"] == "invalid_core_input" and not result["started"]
+    persist.assert_awaited_once()
+    assert manager.calls == 0
 
 
+@pytest.mark.parametrize("failure", [None, False, RuntimeError("temporarily unavailable")])
+async def test_oversized_asr_preserves_valid_sibling_writeback_before_rejection(monkeypatch, failure):
+    import copy
+    from main_routers import platform_dialogue_router as routes
+    from utils.platform_content import platform_content_fingerprint
+    manager = Manager()
+    contents = [{"attachments": [{"type": "audio", "url": "long"}]},
+                {"attachments": [{"type": "audio", "url": "short"}]}]
+    recognized = [{"0": "x" * 16001}, {"0": "remember I drink tea"}]
+    original = copy.deepcopy(recognized)
+    resolve = AsyncMock(return_value={"transcriptions": recognized,
+        "transcripts": [list(row.values()) for row in recognized], "media_texts": ["", ""], "images": []})
+    authorize = AsyncMock(return_value=True if failure is None else failure)
+    if isinstance(failure, Exception):
+        authorize.side_effect = failure
+    monkeypatch.setattr(routes, "_authorize", authorize)
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=resolve, persist_speech=routes._persist_speech)
+    result = await gateway.submit(request(contents=contents, message_ids=[101, 102]))
+    assert result["reason"] == ("invalid_core_input" if failure is None else "session_busy")
+    assert not result["started"] and manager.calls == 0
+    authorize.assert_awaited_once()
+    assert authorize.await_args.kwargs["speech"] == [{"message_id": 102,
+        "content_hash": platform_content_fingerprint(contents[1]), "transcripts": recognized[1]}]
+    assert recognized == original
 
 
+async def test_valid_speech_in_rejected_batch_reaches_host_memory(tmp_path, monkeypatch):
+    import json
+    from fastapi import FastAPI
+    from app.agent_server import api_platform_adapters as host_routes
+    from main_routers import platform_dialogue_router as routes
+    from config import TOOL_SERVER_PORT
+    from tests.unit.nekopower.test_platform_speech_writeback import setup, prepare, stored, admission
+    from tests.unit.test_platform_media_understanding import wav
+    from utils.platform_media import PlatformMediaResolver
+    async with setup(tmp_path) as state:
+        adapter, long_content, long_mid = await prepare(state)
+        short_content = {"version": 1, "text": "", "attachments": [{"type": "audio", "url": "short"}]}
+        from utils.platform_content import render_platform_content
+        short_mid = await state.seed(render_platform_content("", short_content))
+        await state.ledger.run(lambda c: c.execute(
+            "UPDATE channel_messages SET content_json=?,status='running' WHERE id=?",
+            (json.dumps(short_content), short_mid)))
+        monkeypatch.setattr(host_routes, "instance_key", lambda: "speech-key")
+        monkeypatch.setattr(routes, "instance_key", lambda: "speech-key")
+        app = FastAPI()
+        app.include_router(host_routes.build_platform_internal_router(
+            AsyncMock(return_value=SimpleNamespace(channel_adapter=adapter))))
+        transcribe = AsyncMock(side_effect=["x" * 16001, "remember I drink tea"])
+        resolver = PlatformMediaResolver(transcribe, downloader=AsyncMock(return_value=wav()))
+        manager = Manager()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                    base_url=f"http://127.0.0.1:{TOOL_SERVER_PORT}") as client:
+            monkeypatch.setattr(routes, "get_internal_http_client", lambda: client)
+            gateway = OwnerDialogueGateway(lambda: {"Neko": manager}, routes._authorize,
+                resolve_media=resolver.resolve, persist_speech=routes._persist_speech)
+            result = await gateway.submit(OwnerDialogueRequest(**admission(), request_id="mixed-asr",
+                text="metadata", contents=[long_content, short_content], message_ids=[long_mid, short_mid]))
+        assert result["reason"] == "invalid_core_input" and not result["started"] and manager.calls == 0
+        assert "host_audio_transcripts" not in await stored(state, long_mid)
+        assert (await stored(state, short_mid))["host_audio_transcripts"] == {"0": "remember I drink tea"}
+        assert transcribe.await_count == 2
+        await state.ledger.run(lambda c: c.execute("UPDATE channel_messages SET status='done' WHERE id IN (?,?)",
+                                                  (long_mid, short_mid)))
+        assert (await state.run())["status"] == "consolidated"
+        assert state.memory.extract_calls[0]["messages"] == ["remember I drink tea"]
 
 
 async def test_completed_turn_retention_never_blocks_new_admission(monkeypatch):
@@ -989,8 +1722,61 @@ async def test_inflight_capacity_is_independent_of_retained_results(monkeypatch,
         await asyncio.wait_for(asyncio.gather(*tasks), 2)
 
 
+@pytest.mark.parametrize("verdict", [False, None])
+async def test_startup_authorization_change_prevents_media_resolution(verdict):
+    manager = Manager()
+    manager.is_active = manager.session_ready = False
+    entered, release = asyncio.Event(), asyncio.Event()
+    auth = AsyncMock(return_value=True)
+    async def start(socket, **kwargs):
+        entered.set()
+        await release.wait()
+        await manager.start(socket, **kwargs)
+    manager.start_session.side_effect = start
+    resolve = AsyncMock(return_value={"media_texts": [], "transcripts": [[]], "images": [], "guidance": ""})
+    gateway = OwnerDialogueGateway(lambda: {"cat": manager}, auth, resolve_media=resolve)
+    req = request(contents=[{"attachments": [{"type": "audio", "url": "https://example.com/voice.wav"}]}])
+    task = asyncio.create_task(gateway.submit(req))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        auth.return_value = verdict
+        release.set()
+        result = await asyncio.wait_for(asyncio.shield(task), 2)
+        assert result["reason"] == ("session_busy" if verdict is None else "owner_not_authorized")
+        assert not result["started"] and manager.calls == 0
+        resolve.assert_not_awaited()
+        # Restored authorization can retry a proven unstarted turn.
+        auth.return_value = True
+        assert (await gateway.submit(replace(req, recover_only=True)))["ok"]
+        resolve.assert_awaited_once()
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2)
 
 
+async def test_multiple_long_platform_transcripts_reach_core_without_annotation_loss():
+    from utils.platform_media import PlatformMediaResolver
+    manager = Manager()
+    asr = AsyncMock()
+    downloader = AsyncMock()
+    resolver = PlatformMediaResolver(asr, downloader=downloader)
+    attachments = [{"type": "audio", "transcript": str(i) * 2000} for i in range(6)]
+    original = manager._process_stream_input
+    captured = []
+    async def process(message):
+        captured.append(message)
+        await original(message)
+    manager._process_stream_input = process
+    result = await OwnerDialogueGateway(lambda: {"cat": manager}, AsyncMock(return_value=True),
+        resolve_media=resolver.resolve).submit(request(text="", contents=[{"text": "", "attachments": attachments}]))
+    assert result["ok"]
+    assert captured[0]["memory_text"] == "\n".join(a["transcript"] for a in attachments)
+    for a in attachments:
+        assert a["transcript"] in captured[0]["data"]
+    asr.assert_not_awaited()
+    downloader.assert_not_awaited()
 
 
 async def test_completed_reply_can_be_collected_after_transient_authorization_failure():

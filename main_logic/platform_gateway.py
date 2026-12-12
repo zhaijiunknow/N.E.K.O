@@ -5,12 +5,14 @@ import asyncio
 import hashlib
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from config import nekopower_settings as settings
 from main_logic.platform_turn import OwnerTurnAccess, PlatformTurnOutput, bind_platform_turn
 
 
+class PlatformSpeechValidationError(ValueError):
+    """Host rejected a speech payload deterministically, before persistence."""
 
 
 @dataclass(frozen=True)
@@ -21,9 +23,12 @@ class OwnerDialogueRequest:
     chat_id: str
     request_id: str
     text: str
+    contents: list[dict] = field(default_factory=list)
     memory_text: str | None = None
     recover_only: bool = False
     collect_only: bool = False
+    message_ids: list[int] = field(default_factory=list)
+    stored_transcriptions: list[dict[str, str]] = field(default_factory=list)
 
 
 def outcome(reason="", *, text="", started=False):
@@ -31,10 +36,12 @@ def outcome(reason="", *, text="", started=False):
 
 
 class OwnerDialogueGateway:
-    def __init__(self, managers, authorize):
+    def __init__(self, managers, authorize, *, resolve_media=None, persist_speech=None):
         self.managers = managers
         self.authorize = authorize
         self.entries = {}
+        self.resolve_media = resolve_media
+        self.persist_speech = persist_speech
 
     async def submit(self, request: OwnerDialogueRequest):
         # Recheck even a cached response: an unbound owner cannot collect it.
@@ -43,7 +50,7 @@ class OwnerDialogueGateway:
             reason = "core_result_pending" if request.collect_only else "session_busy"
             return outcome(reason if authorized is None else "owner_not_authorized", started=request.collect_only)
         key = (request.character, request.platform, request.sender_id, request.chat_id, request.request_id)
-        fingerprint = hashlib.sha256(json.dumps([request.text, request.memory_text],
+        fingerprint = hashlib.sha256(json.dumps([request.text, request.contents, request.memory_text, request.message_ids],
             ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
         now = time.monotonic()
         for old_key, (_, task, created) in list(self.entries.items()):
@@ -141,8 +148,113 @@ class OwnerDialogueGateway:
                     return outcome("session_busy")
                 admitted_session = manager.session
                 admitted_epoch = getattr(manager, "_user_session_abandon_epoch", 0)
-                turn_text = request.text
-                memory_text = request.memory_text if request.memory_text is not None else request.text
+                # PROMPT-INTEGRATION: transport media guidance is transient input;
+                # persona, memory and response orchestration belong to the shared Core.
+                turn_text, turn_images = request.text, []
+                # Canonical words travel independently of optional media metadata,
+                # including reference-only and metadata-budget fallback batches.
+                memory_text = request.memory_text
+                if memory_text is None:
+                    memory_text = ("\n".join(str(c.get("text") or "") for c in request.contents).strip()
+                                   if request.contents else request.text)
+                if request.contents:
+                    from utils.platform_content import canonical_platform_words
+                    memory_text = canonical_platform_words(request.contents)
+                if len(memory_text) > settings.PLATFORM_CORE_MAX_TEXT_CHARS:
+                    return outcome("invalid_core_input")
+                if request.contents:
+                    if self.resolve_media is None:
+                        return outcome("media_unavailable")
+                    contents = request.contents
+                    if any(request.stored_transcriptions):
+                        # The Host must confirm the immutable row fingerprint, audio
+                        # indices and stored values before Main can reuse this hint.
+                        if len(request.stored_transcriptions) != len(contents) or self.persist_speech is None:
+                            return outcome("invalid_core_input")
+                        try:
+                            persisted = await self.persist_speech(request, request.stored_transcriptions)
+                        except PlatformSpeechValidationError:
+                            return outcome("invalid_core_input")
+                        except Exception:
+                            return outcome("session_busy")
+                        if persisted is not True:
+                            return outcome("session_busy")
+                        contents = [dict(content, attachments=[dict(a) for a in content.get("attachments", [])])
+                                    for content in contents]
+                        for content, stored in zip(contents, request.stored_transcriptions):
+                            for index, speech in stored.items():
+                                content["attachments"][int(index)]["transcript"] = speech
+                    # Verified durable speech is canonical even when supplemental
+                    # media resolution fails (including its serialized-size guard).
+                    memory_text = canonical_platform_words(contents)
+                    # Finish/persist remaining speech before rejecting aggregate
+                    # length: a retry may already contain large committed chunks.
+                    # Session startup can wait while the owner/channel is revoked.
+                    # Refresh trust before any attachment download or cloud ASR,
+                    # not only before generation after the media work is done.
+                    authorized = await self.authorize(request)
+                    if authorized is not True:
+                        return outcome("session_busy" if authorized is None else "owner_not_authorized")
+                    try:
+                        media_options = ({"verified_transcriptions": request.stored_transcriptions}
+                                         if any(request.stored_transcriptions) else {})
+                        media = await self.resolve_media(request.character, request.contents, **media_options)
+                        recognized = media.get("transcriptions", [])
+                        if request.stored_transcriptions and len(recognized) == len(request.stored_transcriptions):
+                            # These positions were verified/persisted for this row
+                            # above. Other cache consumers still write their own row.
+                            recognized = [{index: words for index, words in current.items()
+                                           if stored.get(index) != words}
+                                          for current, stored in zip(recognized, request.stored_transcriptions)]
+                        # Reject oversized speech without losing valid siblings.
+                        # Keep row/index alignment for Host fingerprint validation;
+                        # never mutate the resolver result or truncate sender words.
+                        oversized = any(len(words) > settings.PLATFORM_CORE_MAX_TEXT_CHARS
+                                        for row in recognized for words in row.values())
+                        if oversized:
+                            recognized = [{index: words for index, words in row.items()
+                                           if len(words) <= settings.PLATFORM_CORE_MAX_TEXT_CHARS}
+                                          for row in recognized]
+                        # Write valid ASR before input rejection or Core can start.
+                        # Temporary write failures remain retryable, not fallback.
+                        if any(recognized) and self.persist_speech is not None:
+                            try:
+                                persisted = await self.persist_speech(request, recognized)
+                            except PlatformSpeechValidationError:
+                                return outcome("invalid_core_input")
+                            except Exception:
+                                return outcome("session_busy")
+                            if persisted is not True:
+                                return outcome("session_busy")
+                        if oversized:
+                            return outcome("invalid_core_input")
+                        from utils.tokenize import truncate_to_tokens
+                        if len(media["transcripts"]) != len(request.contents):
+                            raise ValueError("invalid_media_transcript_count")
+                        # Preserve message order: a later correction must remain
+                        # later than the voice message it corrects.
+                        words = []
+                        for content, speech in zip(request.contents, media["transcripts"]):
+                            words.extend([str(content.get("text") or ""), *speech])
+                        resolved_memory_text = "\n".join(filter(None, words)).strip()
+                        if len(resolved_memory_text) > settings.PLATFORM_CORE_MAX_TEXT_CHARS:
+                            return outcome("invalid_core_input")
+                        # Accepted words are never charged to the supplemental
+                        # evidence budget. Each media item gets a fair share.
+                        extras = [text for text in media["media_texts"] if text]
+                        share = settings.PLATFORM_MEDIA_PROMPT_MAX_TOKENS // max(1, len(extras))
+                        evidence = "\n".join(truncate_to_tokens(text, share) for text in extras)
+                        resolved_turn_text = "\n".join(filter(None, [resolved_memory_text, media["guidance"], evidence]))
+                        resolved_images = [image["data"] for image in media["images"]]
+                        memory_text, turn_text, turn_images = resolved_memory_text, resolved_turn_text, resolved_images
+                    except Exception:
+                        # Use the same rendering as Host, with verified speech
+                        # in its original message slot, never appended or repeated.
+                        # Metadata remains transient; canonical memory is separate.
+                        from utils.platform_content import render_platform_content
+                        turn_text = "\n".join(render_platform_content(
+                            str(content.get("text") or ""), content, transcript_status="transcribed",
+                        ) for content in contents)
                 if len(memory_text) > settings.PLATFORM_CORE_MAX_TEXT_CHARS:
                     return outcome("invalid_core_input")
                 authorized = await self.authorize(request)
@@ -177,6 +289,7 @@ class OwnerDialogueGateway:
                             started = True
                             await manager._process_stream_input({
                                 "input_type": "text", "data": turn_text,
+                                **({"platform_images": turn_images} if turn_images else {}),
                                 "memory_text": memory_text, "source": "platform_owner",
                                 "request_id": wire_id,
                             })
