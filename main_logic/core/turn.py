@@ -634,6 +634,10 @@ class TurnMixin:
             logger.info("[%s] session takeover active: dropping ordinary realtime text chunk len=%d", self.lanlan_name, len(text or ""))
             return
 
+        from main_logic.platform_turn import current_platform_turn
+        if current_platform_turn(self) is not None:
+            tts_enabled = False
+
         if not ui_enabled and not tts_enabled:
             return
 
@@ -1534,6 +1538,10 @@ class TurnMixin:
         The fallback also supports older manager-shaped test harnesses. No state
         is assigned here: optional output ownership lives in manager.__init__.
         """
+        from main_logic.platform_turn import current_platform_turn
+        platform_turn = current_platform_turn(self)
+        if platform_turn is not None:
+            return platform_turn.output
         output = getattr(self, "_dialogue_output", None)
         if output is not None:
             return output
@@ -1861,7 +1869,8 @@ class TurnMixin:
                     await self._send_turn_abandoned(active_request_id)
             return
 
-        if self.use_tts and self.tts_thread and self.tts_thread.is_alive():
+        from main_logic.platform_turn import current_platform_turn
+        if current_platform_turn(self) is None and self.use_tts and self.tts_thread and self.tts_thread.is_alive():
             logger.info("📨 Response complete (LLM 回复结束)")
             try:
                 await self._request_tts_done_for_turn(
@@ -1900,6 +1909,12 @@ class TurnMixin:
         archiving/prewarming and fall into the "context grows → keeps truncating
         and recovering" loop.
         """
+        from main_logic.platform_turn import current_platform_turn
+        if current_platform_turn(self) is not None:
+            # Prewarm and agent callbacks belong to the desktop session, not
+            # the request-local output/policy captured by this platform turn.
+            self._turn_wrap_up_owed = True
+            return
         self._turn_wrap_up_owed = False
         # ── Hot-switch logic ─────────────────────────────────────────────────────────
         # Skip all hot-switch checks while switching.
@@ -2125,6 +2140,10 @@ class TurnMixin:
                 # taken over now, the close must still send one.
                 self._discarded_turn_open = True
             self._reset_ai_turn_buffer()
+            from main_logic.platform_turn import current_platform_turn
+            platform_turn = current_platform_turn(self)
+            if platform_turn is not None:
+                platform_turn.output.discard(active_request_id)
             if self.sync_message_queue:
                 self.sync_message_queue.put({
                     'type': 'system',
@@ -2727,6 +2746,9 @@ class TurnMixin:
         voice session must not tear that session down. Returns True when the
         message was consumed.
         """
+        from main_logic.platform_turn import current_platform_turn
+        if current_platform_turn(self) is not None:
+            return False
         data = message.get("data")
         if not isinstance(data, str):
             return False
@@ -3340,6 +3362,9 @@ class TurnMixin:
         message['chat_original_source'] = proof
         if metadata:
             message["metadata"] = metadata
+        from main_logic.platform_turn import current_platform_turn
+        if current_platform_turn(self) is not None:
+            message["metadata"] = {**(metadata or {}), "source": "platform_owner"}
 
         # Always write sync_message_queue/message_cache regardless of WS success,
         # preserving assistant content in cross_server history after disconnects.
