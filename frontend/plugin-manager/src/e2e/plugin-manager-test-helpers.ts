@@ -95,6 +95,9 @@ export async function isolateAppearanceApis(page: Page) {
   await page.route('**/plugin/adapter%23appearance/ui/?*', (route) =>
     route.fulfill({ status: 404, contentType: 'text/html', body: 'No custom UI in this fixture' })
   )
+  await page.route("**/console/platform-adapters", route => route.fulfill({ json: { adapters: [] } }))
+  // Appearance fixtures are static; 204 closes EventSource without reconnecting.
+  await page.route('**/console/platform-adapters/events', route => route.fulfill({ status: 204 }))
   return unexpectedRequests
 }
 
