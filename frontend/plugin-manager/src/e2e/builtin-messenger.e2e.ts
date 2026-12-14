@@ -551,3 +551,44 @@ test('QQ idle status does not poll and a platform event refreshes it', async ({ 
   await page.evaluate(() => (window as unknown as { emitPlatformChange: () => void }).emitPlatformChange())
   await expect.poll(() => reads).toBe(initial + 1)
 })
+
+
+test('扫码部分成功停止收取并在刷新后保留重新扫码提示', async ({ page }) => {
+  await fixture(page)
+  let partial = false
+  let polls = 0
+  let starts = 0
+  const status = () => ({
+    id: 'qq-official', platform: 'qq_official', plugin_id: '@host:qq_official',
+    state: partial ? 'error' : 'stopped', error: partial ? 'qq_account_switch_pending' : '',
+    received: 0, sent: 0, last_inbound: '', secret_configured: partial,
+    owner_binding_required: partial,
+    config: { app_id: partial ? '987654' : '', sandbox: false, auto_connect: false, revision: partial ? 1 : 0 },
+  })
+  await page.route('**/console/adapters/qq-official', route => route.fulfill({ json: status() }))
+  await page.route('**/console/adapters/qq-official/start', route => {
+    starts++
+    return route.fulfill({ json: status() })
+  })
+  await page.route('**/console/adapters/qq-official/qr/start', route => route.fulfill({ json: {
+    session_id: 'partial-qr', state: 'pending', expires_in: 300,
+  } }))
+  await page.route('**/console/adapters/qq-official/qr/poll', route => {
+    polls++
+    partial = true
+    return route.fulfill({ json: {
+      session_id: 'partial-qr', state: 'partial', credentials_saved: true,
+      owner_binding: 'rescan_required', rescan_required: true, status: status(),
+    } })
+  })
+  await page.goto(`${PREVIEW_ORIGIN}/ui/adapters/qq-official`)
+  await page.getByRole('button', { name: '生成登录二维码', exact: true }).click()
+  await expect(page.getByRole('status').filter({ hasText: '旧账号任务尚未清理完成' })).toBeVisible()
+  await expect(page.getByText('机器人凭据已保存，但主人绑定尚未完成。请停止连接后重新扫码；重新连接不会自动补绑主人。', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '取消扫码', exact: true })).toHaveCount(0)
+  expect(starts).toBe(0)
+  expect(polls).toBe(1)
+  await page.reload()
+  await expect(page.getByText('机器人凭据已保存，但主人绑定尚未完成。请停止连接后重新扫码；重新连接不会自动补绑主人。', { exact: true })).toBeVisible()
+  expect(polls).toBe(1)
+})

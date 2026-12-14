@@ -11,6 +11,7 @@ export interface QQStatus {
   invalid_fields?: string[]
   received: number
   sent: number
+  owner_binding_required?: boolean
   secret_configured: boolean
   config: { app_id: string; sandbox: boolean; revision: number; auto_connect?: boolean }
 }
@@ -48,11 +49,13 @@ export function messengerError(error: unknown): string {
 
 export interface QrLogin {
   session_id: string
-  state: 'pending' | 'completed' | 'expired' | 'cancelled' | 'error'
+  state: 'pending' | 'completed' | 'partial' | 'expired' | 'cancelled' | 'error'
   image?: string
   expires_in?: number
   status?: QQStatus
-  owner_binding?: 'bound' | 'identity_unavailable' | 'failed' | 'unknown'
+  owner_binding?: 'bound' | 'identity_unavailable' | 'failed' | 'unknown' | 'rescan_required'
+  credentials_saved?: boolean
+  rescan_required?: boolean
 }
 export const startQQQr = (revision: number) =>
   request.post<QrLogin, QrLogin>('/console/adapters/qq-official/qr/start', { revision }, quiet)

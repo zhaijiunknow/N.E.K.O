@@ -302,9 +302,10 @@ const disconnect = () =>
 const mode = ref('qr')
 const qr = ref<QrLogin>()
 const ownerBindingMessage = computed(() => {
-  const outcome = qr.value?.owner_binding
+  const outcome = status.value?.owner_binding_required ? 'rescan_required' : qr.value?.owner_binding
   if (!outcome) return ''
   return {
+    rescan_required: '机器人凭据已保存，但主人绑定尚未完成。请停止连接后重新扫码；重新连接不会自动补绑主人。',
     bound: '扫码账号已绑定为 NEKO 主人，无需再发送配对码。',
     identity_unavailable: '机器人凭据已保存，但扫码未返回有效用户身份，未绑定主人。请重新扫码或使用本体身份配对。',
     failed: '机器人凭据已保存，但本体拒绝了主人绑定。请检查本体身份设置后重试。',
@@ -319,6 +320,7 @@ const qrLabel = computed(
       completed: status.value?.state === 'error'
         ? '扫码成功，凭据已保存，但连接失败，请检查后重新连接'
         : active.value ? '扫码成功，已自动发起连接' : '扫码成功，连接已停止',
+      partial: '凭据已保存，但旧账号任务尚未清理完成，未连接、未绑定主人。请稍后重新扫码。',
       expired: '二维码已过期，请重新生成',
       cancelled: '已取消扫码',
       error: '扫码未完成，请重新生成二维码',
@@ -363,7 +365,8 @@ async function refreshQr() {
       status.value = result.status
       Object.assign(form, { ...result.status.config, client_secret: '' })
       error.value = ''
-      if (result.status.state === 'error') ElMessage.warning('扫码成功，但自动连接失败，请查看连接异常')
+      if (result.state === 'partial') ElMessage.warning('凭据已保存，但换号尚未完成。请重新扫码，不要将凭据保存视为绑定成功。')
+      else if (result.status.state === 'error') ElMessage.warning('扫码成功，但自动连接失败，请查看连接异常')
       else if (result.owner_binding && result.owner_binding !== 'bound')
         ElMessage.warning('已发起自动连接，但主人绑定未确认，请查看绑定提示')
       else ElMessage.success(result.owner_binding === 'bound' ? '已绑定主人，正在自动连接' : '扫码成功，正在自动连接')
