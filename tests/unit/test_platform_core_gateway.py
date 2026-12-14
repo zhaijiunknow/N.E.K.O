@@ -221,7 +221,7 @@ async def test_router_requires_signed_internal_proof_even_on_loopback(monkeypatc
     app.include_router(routes.router)
     app.state.platform_dialogue_gateway = SimpleNamespace(submit=AsyncMock(return_value={"ok": True}))
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 12345))
-    body = request().__dict__
+    body = dict(request().__dict__, lease_token="active-lease")
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48911") as client:
         assert (await client.post("/internal/platform/dialogue", json=body)).status_code == 403
         proof = internal_service_proof("test-key", "POST", "/internal/platform/dialogue", port=48911)
@@ -1634,7 +1634,7 @@ async def test_valid_speech_in_rejected_batch_reaches_host_memory(tmp_path, monk
     from app.agent_server import api_platform_adapters as host_routes
     from main_routers import platform_dialogue_router as routes
     from config import TOOL_SERVER_PORT
-    from tests.unit.nekopower.test_platform_speech_writeback import setup, prepare, stored, admission
+    from tests.unit.nekopower.test_platform_speech_writeback import setup, prepare, stored, admission, activate_lease
     from tests.unit.test_platform_media_understanding import wav
     from utils.platform_media import PlatformMediaResolver
     async with setup(tmp_path) as state:
@@ -1642,6 +1642,7 @@ async def test_valid_speech_in_rejected_batch_reaches_host_memory(tmp_path, monk
         short_content = {"version": 1, "text": "", "attachments": [{"type": "audio", "url": "short"}]}
         from utils.platform_content import render_platform_content
         short_mid = await state.seed(render_platform_content("", short_content))
+        await activate_lease(state, adapter, [long_mid, short_mid])
         await state.ledger.run(lambda c: c.execute(
             "UPDATE channel_messages SET content_json=?,status='running' WHERE id=?",
             (json.dumps(short_content), short_mid)))
@@ -1658,7 +1659,7 @@ async def test_valid_speech_in_rejected_batch_reaches_host_memory(tmp_path, monk
             monkeypatch.setattr(routes, "get_internal_http_client", lambda: client)
             gateway = OwnerDialogueGateway(lambda: {"Neko": manager}, routes._authorize,
                 resolve_media=resolver.resolve, persist_speech=routes._persist_speech)
-            result = await gateway.submit(OwnerDialogueRequest(**admission(), request_id="mixed-asr",
+            result = await gateway.submit(OwnerDialogueRequest(**admission([long_mid, short_mid]),
                 text="metadata", contents=[long_content, short_content], message_ids=[long_mid, short_mid]))
         assert result["reason"] == "invalid_core_input" and not result["started"] and manager.calls == 0
         assert "host_audio_transcripts" not in await stored(state, long_mid)
