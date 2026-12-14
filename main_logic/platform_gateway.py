@@ -29,6 +29,7 @@ class OwnerDialogueRequest:
     collect_only: bool = False
     message_ids: list[int] = field(default_factory=list)
     stored_transcriptions: list[dict[str, str]] = field(default_factory=list)
+    lease_token: str = ""
 
 
 def outcome(reason="", *, text="", started=False):

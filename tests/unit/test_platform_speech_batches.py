@@ -23,13 +23,14 @@ async def test_writeback_splits_one_row_without_changing_indices_or_words(monkey
     content = {"attachments": [{"type": "audio", "url": str(i)} for i in range(8)]}
     words = {str(i): ('"\\\n' * 4000) for i in range(8)}
     original = copy.deepcopy(words)
-    body = request(contents=[content], message_ids=[91])
+    body = request(contents=[content], message_ids=[91], lease_token="speech-lease")
     calls = []
     async def authorize(body, *, speech):
         calls.append(copy.deepcopy(speech))
         assert len(json.dumps(speech, ensure_ascii=False)) <= settings.PLATFORM_MEDIA_WIRE_CHARS
         PlatformAdmissionBody(character=body.character, platform=body.platform,
-            sender_id=body.sender_id, chat_id=body.chat_id, speech=speech)
+            sender_id=body.sender_id, chat_id=body.chat_id, speech=speech,
+            lease_token=body.lease_token, request_id=body.request_id)
         return True
     monkeypatch.setattr(routes, "_authorize", authorize)
     assert await routes._persist_speech(body, [words]) is True
@@ -49,7 +50,7 @@ async def test_writeback_splits_one_row_without_changing_indices_or_words(monkey
 async def test_partial_signed_writeback_recovers_remaining_speech_before_rejection(
         tmp_path, monkeypatch, escaped, fail_second_chunk):
     from app.agent_server import api_platform_adapters as host_routes
-    from tests.unit.nekopower.test_platform_speech_writeback import setup, prepare, stored, admission
+    from tests.unit.nekopower.test_platform_speech_writeback import setup, prepare, stored, admission, activate_lease
     from tests.unit.test_platform_media_understanding import wav
     from utils.platform_content import render_platform_content
     from utils.platform_media import PlatformMediaResolver
@@ -64,6 +65,7 @@ async def test_partial_signed_writeback_recovers_remaining_speech_before_rejecti
                 "UPDATE channel_messages SET content_json=?,status='running' WHERE id=?", (json.dumps(content), mid)))
             contents.append(content)
             mids.append(mid)
+        await activate_lease(state, adapter, mids)
         words = ('"' if escaped else 'x') * 13000
         asr = AsyncMock(side_effect=["x" * 16001, *[words] * 5, "remember I drink tea"])
         resolver = PlatformMediaResolver(asr, downloader=AsyncMock(return_value=wav()))
@@ -92,7 +94,7 @@ async def test_partial_signed_writeback_recovers_remaining_speech_before_rejecti
                         return httpx.Response(503, request=httpx.Request("POST", url))
                 return await host_client.post(url, **kwargs)
             monkeypatch.setattr(routes, "get_internal_http_client", lambda: SimpleNamespace(post=post))
-            body = {**admission(), "request_id": "chunked-asr", "text": "metadata",
+            body = {**admission(mids), "text": "metadata",
                     "contents": contents, "message_ids": mids}
             proof = internal_service_proof("speech-key", "POST", "/internal/platform/dialogue", port=MAIN_SERVER_PORT)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
@@ -123,4 +125,4 @@ async def test_durable_speech_hints_keep_per_item_and_global_count_bounds(speech
     from pydantic import ValidationError
     with pytest.raises(ValidationError):
         routes.OwnerTextBody(character="cat", platform="qq_official", sender_id="owner", chat_id="owner",
-            request_id="bad", text="metadata", stored_transcriptions=speech)
+            request_id="bad", lease_token="speech-lease", text="metadata", stored_transcriptions=speech)

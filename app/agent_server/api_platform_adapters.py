@@ -94,6 +94,8 @@ class PlatformAdmissionBody(BaseModel):
     sender_id: str = Field(min_length=1, max_length=256)
     chat_id: str = Field(min_length=1, max_length=256)
     speech: list[PlatformSpeechBody] = Field(default_factory=list, max_length=settings.PLATFORM_MEDIA_MAX_MESSAGES)
+    lease_token: str = Field(min_length=1, max_length=128)
+    request_id: str = Field(min_length=1, max_length=256)
 
     @field_validator("speech")
     @classmethod

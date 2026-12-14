@@ -52,6 +52,7 @@ class OwnerTextBody(PlatformContentBody):
     memory_text: str | None = Field(default=None, max_length=settings.PLATFORM_CORE_MAX_TEXT_CHARS)
     recover_only: bool = False
     collect_only: bool = False
+    lease_token: str = Field(min_length=1, max_length=128)
     message_ids: list[int] = Field(default_factory=list, max_length=settings.PLATFORM_MEDIA_MAX_MESSAGES)
     stored_transcriptions: list[dict[str, str]] = Field(default_factory=list, max_length=settings.PLATFORM_MEDIA_MAX_MESSAGES)
 
@@ -73,6 +74,7 @@ async def _authorize(body, *, speech=None):
             f"http://127.0.0.1:{TOOL_SERVER_PORT}{path}",
             json={"character": body.character, "platform": body.platform,
                   "sender_id": body.sender_id, "chat_id": body.chat_id,
+                  "lease_token": body.lease_token, "request_id": body.request_id,
                   **({"speech": speech} if speech else {})},
             headers={INTERNAL_SERVICE_HEADER: proof}, timeout=5.0,
         )
