@@ -242,6 +242,16 @@ def test_gate_prefers_enabled_subscription_notification_over_legacy_wake():
     adapter.start.assert_not_awaited()
 
 
+def test_gate_notification_does_not_build_a_cold_host(monkeypatch):
+    from app.agent_server import nekopower_mount
+    from nekopower.host import mount
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(nekopower_mount, "peek_host", lambda: None)
+    build = Mock(side_effect=AssertionError("must not build"))
+    monkeypatch.setattr(mount, "get_host", build)
+    nekopower_mount.notify_platform_enabled_changed()
+    build.assert_not_called()
 
 
 async def test_integer_lifecycle_attribute_does_not_change_noarg_restore_contract():
@@ -311,3 +321,35 @@ async def test_lazy_status_read_does_not_invalidate_cold_restore_but_stop_does()
     await registry.restore_connections(generations=original)
     assert adapter.restore_connection_for_generation.await_count == 1
     await registry.close()
+
+
+def test_qq_configuration_read_is_authenticated_and_allowlisted():
+    from app.agent_server.api_console import build_console_router, TOKEN_HEADER
+    from app.agent_server.platforms.builtin_qq import QQ_DESCRIPTOR
+    registry = PlatformAdapterRegistry()
+    adapter = transport()
+    adapter.snapshot.return_value = {
+        "config": {"app_id": "123456", "sandbox": False, "auto_connect": False,
+                   "revision": 3, "client_secret": "never-public"},
+        "secret_configured": True, "owner_binding_required": False,
+        "error": "never-public", "future_private_field": "never-public",
+    }
+    registry.register(QQ_DESCRIPTOR, adapter)
+    async def get_host():
+        return SimpleNamespace(platform_adapters=registry)
+    app = FastAPI()
+    app.include_router(build_console_router(get_host, token=lambda: "local"))
+    with TestClient(app) as client:
+        path = "/console/platform-adapters/qq-official/config"
+        assert client.get(path).status_code == 403
+        response = client.get(path, headers={TOKEN_HEADER: "local"})
+        assert response.status_code == 200
+        assert response.json() == {
+            "config": {"app_id": "123456", "sandbox": False,
+                       "auto_connect": False, "revision": 3},
+            "secret_configured": True, "owner_binding_required": False,
+        }
+        assert "never-public" not in response.text
+        adapter.snapshot.side_effect = OSError("never-public")
+        failed = client.get(path, headers={TOKEN_HEADER: "local"})
+        assert failed.status_code == 503 and "never-public" not in failed.text

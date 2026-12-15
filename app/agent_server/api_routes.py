@@ -696,6 +696,20 @@ async def set_agent_flags(payload: Dict[str, Any]):
     return {"success": True, "agent_flags": _agent_flags_snapshot()}
 
 
+def _enable_analyzer_with_platform_restore(profile: Any) -> bool:
+    """Share the OFF-to-ON platform restore edge across modern and legacy APIs."""
+    was_on = bool(Modules.analyzer_enabled)
+    Modules.analyzer_enabled = True
+    Modules.analyzer_profile = profile
+    if not was_on:
+        # Adapter restore owns auto-connect policy; no panel reads or model warmup.
+        from .nekopower_mount import restore_platform_connections, notify_platform_enabled_changed
+
+        notify_platform_enabled_changed()
+        _create_tracked_task(restore_platform_connections())
+    return was_on
+
+
 @app.post("/agent/command", dependencies=[Depends(require_launch_token)])
 async def agent_command(payload: Dict[str, Any]):
     t0 = time.perf_counter()
@@ -712,9 +726,7 @@ async def agent_command(payload: Dict[str, Any]):
         persist_intent = bool((payload or {}).get("_persist_intent", True))
         gate = _check_agent_api_gate()
         if enabled:
-            was_on = bool(Modules.analyzer_enabled)
-            Modules.analyzer_enabled = True
-            Modules.analyzer_profile = (payload or {}).get("profile", {}) or {}
+            was_on = _enable_analyzer_with_platform_restore((payload or {}).get("profile", {}) or {})
             if gate.get("ready") is True:
                 if not was_on:
                     # Until the check below answers, "not ready" with no
@@ -758,6 +770,11 @@ async def agent_command(payload: Dict[str, Any]):
                 })
         else:
             Modules.analyzer_enabled = False
+            # Before teardown can await: idle outbox workers need a signal to
+            # observe the gate. end_all stops commissions, not the host itself.
+            from .nekopower_mount import notify_platform_enabled_changed
+
+            notify_platform_enabled_changed()
             Modules.analyzer_profile = {}
             # Nothing of the main dialogue is kept for task agents while it is off.
             forget_turns_for_task_agents()
@@ -1258,6 +1275,9 @@ async def admin_control_asked(request: Request, payload: Dict[str, Any]):
 async def admin_control(payload: Dict[str, Any]):
     action = (payload or {}).get("action")
     if action == "end_all":
+        # This stop owns only work already present at its entry. A later ON
+        # edge may register a restore while stop_everything awaits teardown.
+        background_at_stop = set(Modules._background_tasks)
         # Every commission under way is stopped. The status is written first
         # and the HUD is told from that, so a card never stays "running"
         # while something slow is still being torn down.
@@ -1268,7 +1288,7 @@ async def admin_control(payload: Dict[str, Any]):
         # Background work that belongs to no commission (a turn check, a
         # voice-transcript hand-over).
         tasks_to_await = []
-        for t in set(Modules._background_tasks):
+        for t in background_at_stop:
             if not t.done():
                 t.cancel()
                 tasks_to_await.append(t)
@@ -1289,7 +1309,7 @@ async def admin_control(payload: Dict[str, Any]):
                     continue
                 if exc is not None:
                     logger.warning(f"[Agent] Error awaiting cancelled background task: {exc}")
-        Modules._background_tasks.clear()
+        Modules._background_tasks.difference_update(background_at_stop)
 
         # Stopping a commission cancels its calls of the built-in tools and
         # gives the desktop and the browser back. Keys a stopped call left
@@ -1324,11 +1344,13 @@ async def admin_control(payload: Dict[str, Any]):
         await releasing_keys
         return {"success": True, "message": "all tasks terminated and cleared"}
     elif action == "enable_analyzer":
-        Modules.analyzer_enabled = True
-        Modules.analyzer_profile = (payload or {}).get("profile", {})
+        _enable_analyzer_with_platform_restore((payload or {}).get("profile", {}))
         return {"success": True, "analyzer_enabled": True, "profile": Modules.analyzer_profile}
     elif action == "disable_analyzer":
         Modules.analyzer_enabled = False
+        from .nekopower_mount import notify_platform_enabled_changed
+
+        notify_platform_enabled_changed()
         Modules.analyzer_profile = {}
         forget_turns_for_task_agents()
         # cascade end_all
