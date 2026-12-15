@@ -217,6 +217,7 @@ class NekoPowerHost:
         downlink_pusher: DownlinkPusher | None = None,
         channel_prefilter: PrefilterFn | None = None,
         default_character_provider: DefaultCharacterProvider | None = None,
+        platform_setup: Any = None,
     ) -> None:
         self.paths = HostPaths(root)
         # What she and the user said lately, from which a commission that
@@ -514,6 +515,11 @@ class NekoPowerHost:
             governance=self.governance,
             shared_artifacts=self.shared_artifacts,
         )
+        from nekopower.host.platform_adapters import PlatformAdapterRegistry
+        self.platform_adapters = PlatformAdapterRegistry()
+        self.platform_router = None
+        if platform_setup is not None:
+            self.platform_adapters, self.platform_router = platform_setup(self)
         self.governance.set_hooks(
             on_owner_notify=self.channel_adapter.deliver_governance_notice,
             on_requester_wake=self.channel_adapter.wake_after_approval,
@@ -4295,6 +4301,10 @@ class NekoPowerHost:
         self.leases.release_all()
         await self.leases.settle()
 
+    async def _close_platform_dialogue(self):
+        if self.platform_router is not None:
+            await self.platform_router.close()
+
     async def _shutdown_steps(self) -> None:
         steps = (
             # First: a change of where a project works that is under way is carried
@@ -4310,6 +4320,8 @@ class NekoPowerHost:
             # What waits stays on record for the next run.
             ("wakes", self.wakes.close),
             ("cron", self.cron.close),
+            ("platform adapters", self.platform_adapters.close),
+            ("platform dialogue", self._close_platform_dialogue),
             ("external channels", self.channel_adapter.shutdown),
             ("governance reaper", self._stop_governance_reaper),
             ("PR worktree watch", self._stop_pr_worktree_watch),
