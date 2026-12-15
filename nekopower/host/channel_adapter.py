@@ -93,6 +93,7 @@ from nekopower.host.memory_bridge import (
     reserved_team_subject,
 )
 from nekopower.host.paths import HostPaths
+from nekopower.host.platform_ids import normalize_external_message_id
 
 logger = logging.getLogger(__name__)
 
@@ -1241,7 +1242,7 @@ class ExternalChannelAdapter:
     # Plugin <-> Platform 1:1 bindings
     # ------------------------------------------------------------------
 
-    async def bind_plugin_platform(self, plugin_id: str, platform: str, *, enabled: bool = True) -> dict[str, Any]:
+    async def bind_plugin_platform(self, plugin_id: str, platform: str, *, enabled: bool = True, retire_inbound: bool = False) -> dict[str, Any]:
         clean_plugin = str(plugin_id or "").strip()
         clean_platform = _normalize_platform(platform)
         if not clean_plugin or not clean_platform:
@@ -1282,6 +1283,16 @@ class ExternalChannelAdapter:
                     "last_error = 'plugin_rebound', lease_token = '' "
                     "WHERE plugin_id = ? AND platform = ? AND status IN ('pending', 'unknown_delivery')",
                     (clean_plugin, prev_platform),
+                )
+            if retire_inbound:
+                # Credential replacement invalidates old admitted messages and
+                # their generation leases, not only already queued replies.
+                conn.execute(
+                    "UPDATE channel_messages SET status='done', outcome='binding_retired', "
+                    "lease_token='', lease_host='', stage='', next_attempt_at=0 "
+                    "WHERE plugin_id=? AND direction IN ('in','system') "
+                    "AND status IN ('pending','running','awaiting_approval')",
+                    (clean_plugin,),
                 )
             return {
                 "plugin_id": clean_plugin,
@@ -1367,6 +1378,7 @@ class ExternalChannelAdapter:
         respond_mode: str = "mention_only",
         display_name: str = "",
         expand_cross_group: bool = False,
+        create_only: bool = False,
     ) -> dict[str, Any]:
         clean_platform = _normalize_platform(platform)
         clean_chat = _normalize_safe_id(external_chat_id)
@@ -1386,6 +1398,12 @@ class ExternalChannelAdapter:
                 "SELECT lanlan_name FROM channel_policies WHERE platform = ? AND external_chat_id = ?",
                 (clean_platform, clean_chat),
             ).fetchone()
+            # Capability-based admission must not overwrite a concurrent local veto.
+            if create_only and prev_row is not None:
+                return dict(conn.execute(
+                    "SELECT * FROM channel_policies WHERE platform=? AND external_chat_id=?",
+                    (clean_platform, clean_chat),
+                ).fetchone())
             prev_lanlan = str(prev_row["lanlan_name"] or "") if prev_row is not None else ""
             conn.execute(
                 "INSERT INTO channel_policies "
@@ -2062,7 +2080,7 @@ class ExternalChannelAdapter:
 
         external_chat_id = _normalize_safe_id(payload.get("external_chat_id"))
         sender_id = _normalize_safe_id(payload.get("sender_id"))
-        external_message_id = _normalize_safe_id(payload.get("external_message_id"))
+        external_message_id = normalize_external_message_id(payload.get("external_message_id"))
         if not external_chat_id or not sender_id or not external_message_id:
             return {"accepted": False, "reason": "invalid_identifiers"}
 
