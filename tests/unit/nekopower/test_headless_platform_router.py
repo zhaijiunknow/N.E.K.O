@@ -183,6 +183,48 @@ async def test_idle_worker_completion_cannot_lose_new_admission(runtime, monkeyp
         await next_worker[1]
     assert runs == [conversation, conversation]
 
+async def test_real_qq_adapter_headless_router_delivers_to_qq_without_desktop(tmp_path, monkeypatch):
+    """Actual QQ worker + router + SQLite + outbox; only network/model are fakes."""
+    from app.agent_server.platforms.builtin_qq import BuiltinQQ, QQ_SOURCE
+    from tests.unit.nekopower.qq_test_helpers import Connection
+    host = make_host(tmp_path)
+    owner = "qq_official:owner"
+    mem = SimpleNamespace(profile=AsyncMock(return_value={"loaded": True, "is_owner_dm": True}),
+        is_owner=AsyncMock(return_value=True), context=AsyncMock(return_value="saved memory"),
+        recall=AsyncMock(), cache=AsyncMock(return_value={"status": "cached"}))
+    model = AsyncMock(return_value="headless reply")
+    dialogue = OwnerDialogue(mem, persona=AsyncMock(return_value="cat"),
+        model=AsyncMock(return_value={"model": "conversation"}), generate=model)
+    router = PlatformRouter(host.ledger, host.channel_adapter, dialogue, AsyncMock(return_value="cat"), sources=(QQ_SOURCE,))
+    sent = asyncio.Event()
+    class Transport(Connection):
+        async def send_text_delivery(self, **kwargs):
+            assert kwargs == {"chat_type": "dm", "chat_id": "owner", "text": "headless reply", "reply_to_message_id": "encoded/opaque+id==" + "A" * 256}
+            sent.set()
+            return "platform-reply-id"
+    adapter = BuiltinQQ(host.paths.root, router, factory=Transport)
+    try:
+        await adapter.configure(app_id="123456", client_secret="test-secret", sandbox=True, revision=0)
+        await adapter.start()
+        # Snapshot updates are event driven; no timer polling to await connection.
+        connected = asyncio.Event()
+        unsubscribe = adapter.subscribe_changes(connected.set)
+        try:
+            async with asyncio.timeout(5):
+                while adapter.state != "connected":
+                    connected.clear()
+                    await connected.wait()
+        finally:
+            unsubscribe()
+        await adapter.connection.messages.put({"message_type": "private", "user_id": "owner", "message_id": "encoded/opaque+id==" + "A" * 256, "content": "hello"})
+        async with asyncio.timeout(5):
+            await sent.wait()
+        assert model.await_count == 1
+        mem.cache.assert_awaited_once_with("cat", owner, "hello", "headless reply")
+    finally:
+        await adapter.close()
+        await router.close()
+        await host.shutdown()
 
 
 async def test_credential_switch_retires_inflight_owner_reply(runtime):
